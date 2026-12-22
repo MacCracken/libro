@@ -48,9 +48,27 @@ fn hasher_update(h, data, len) {
     return 0;
 }
 
+# ⚠ 2.11.4: FINALIZING RELEASES THE HASHER.
+#
+# `hasher_new` takes two freelist blocks, the 16-byte hasher and sigil's 144-byte
+# SHA-256 context, and through 2.11.3 nothing gave them back. Every entry hash,
+# entry verify, Merkle node, anchor and tree head kept both. Measured at 2.11.4:
+# verifying 100,000 stored entries left 30 MB resident after the walk. The
+# freelist maps its own memory, so `alloc_used()` never saw it; the 2.10.0
+# "a streaming append allocates NOTHING" assertion reads only that counter, and
+# every streaming append was keeping both blocks.
+#
+# A hasher is finalized once. After either finalize below, `h` is gone.
+fn _hasher_release(h) {
+    fl_free(load64(h));
+    fl_free(h);
+    return 0;
+}
+
 fn hasher_finalize_hex(h) {
     var digest = alloc(32);
     sha256_finalize(load64(h), digest);
+    _hasher_release(h);
     return hex_encode_str(digest, 32);
 }
 
@@ -68,6 +86,7 @@ fn hasher_finalize_hex(h) {
 # Byte-for-byte identical: same lowercase alphabet, same nibble order.
 fn hasher_finalize_hex_into(h, digest_out, hex_out) {
     sha256_finalize(load64(h), digest_out);
+    _hasher_release(h);
     var i = 0;
     while (i < 32) {
         var b = load8(digest_out + i) & 0xFF;

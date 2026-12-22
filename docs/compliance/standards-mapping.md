@@ -234,19 +234,20 @@ windows.
 
 Libro's supply chain is short and auditable:
 
-- **Cyrius toolchain**: pinned in `cyrius.cyml` `cyrius = "6.7.18"`.
+- **Cyrius toolchain**: pinned in `cyrius.cyml` `cyrius = "6.7.24"`.
   CI reads this field and installs exactly that toolchain via the
   canonical `scripts/install.sh` flow.
-- **sigil**: pinned in `cyrius.cyml` `[deps.sigil] tag = "3.13.15"`,
+- **sigil**: pinned in `cyrius.cyml` `[deps.sigil] tag = "3.14.9"`,
   resolved by `cyrius deps` as a thin sub-surface
   (`dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`) rather than
   the monolithic bundle. Carries the FIPS 204 ML-DSA-65 stack libro
   2.2+ depends on; the unused x509/RSA/authenticode fold is not linked.
 - **sigil (TPM)**: pinned in `cyrius.cyml` `[deps.sigil_tpm] tag =
-  "3.13.15"`, `optional` and gated behind the `tpm` feature. Carries
+  "3.14.9"`, `optional` and gated behind the `tpm` feature. Carries
   TPM 2.0 primitives for the opt-in `-D LIBRO_TPM` build; absent
-  entirely from default builds.
-- **patra**: pinned in `cyrius.cyml` `[deps.patra] tag = "1.16.6"`
+  entirely from default builds. At 3.14.9 that build does not compile
+  (CHANGELOG `[2.11.4]`, *Known issue*).
+- **patra**: pinned in `cyrius.cyml` `[deps.patra] tag = "1.17.3"`
   (`lib/patra.cyr`). Carries the prepared-statement / group-commit
   / STR-btree features libro 2.4+ uses.
 - **stdlib modules** (the 27 in `cyrius.cyml` `[deps] stdlib`:

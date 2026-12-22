@@ -84,14 +84,26 @@ fn _sig_decode_checked(sig_hex, want_hex_chars) {
     return b;
 }
 
+# ⚠ 2.11.4: A KEYGEN WITH NO RANDOM BYTES RETURNS 0, NOT A KEY.
+#
+# Through 2.11.3 the three keygens below ignored `random_bytes`'s answer. If
+# getrandom failed (denied by a seccomp policy, or absent), the seed was whatever
+# the stack held, and the key derived from it was one an attacker could derive
+# too, returned as if nothing had happened. Now each draws before it allocates,
+# and a draw that does not fill the seed logs an error and returns 0. The draw
+# stays blocking (flags 0): a key waits for a seeded CRNG, unlike an entry id
+# (see `uuid_v4`).
 fn signing_key_generate() {
     sakshi_info("signing: key generate", 21);
+    secret var seed_stack[32];
+    if (random_bytes(&seed_stack, 32) != 32) {
+        sakshi_error("signing: no random bytes; no key generated", 42);
+        return 0;
+    }
     var sk = fl_alloc(72);
     var sk_bytes = alloc(64);
     var pk_bytes = alloc(32);
     var seed = alloc(32);
-    secret var seed_stack[32];
-    random_bytes(&seed_stack, 32);
     memcpy(seed, &seed_stack, 32);
     ed25519_keypair(seed, sk_bytes, pk_bytes);
     store64(sk, sk_bytes);
@@ -113,12 +125,15 @@ fn signing_key_generate() {
 # `signing_key_zeroize` clears it from the struct.
 fn signing_key_generate_mldsa() {
     sakshi_info("signing: key generate (mldsa65)", 31);
+    secret var seed_stack[32];
+    if (random_bytes(&seed_stack, 32) != 32) {
+        sakshi_error("signing: no random bytes; no key generated", 42);
+        return 0;
+    }
     var sk = fl_alloc(72);
     var sk_bytes = alloc(MLDSA65_SK_BYTES);
     var pk_bytes = alloc(MLDSA65_PK_BYTES);
     var seed = alloc(32);
-    secret var seed_stack[32];
-    random_bytes(&seed_stack, 32);
     memcpy(seed, &seed_stack, 32);
     mldsa65_keypair_from_seed(seed, pk_bytes, sk_bytes);
     store64(sk, sk_bytes);
@@ -141,22 +156,26 @@ fn signing_key_generate_mldsa() {
 # domain-separation is free.
 fn signing_key_generate_hybrid() {
     sakshi_info("signing: key generate (hybrid)", 30);
+    # Both seeds come from one 64-byte draw, made before anything is
+    # allocated: a failed draw refuses the pair, never half of it. The two
+    # halves are distinct CSPRNG output, as two draws were.
+    secret var seeds_stack[64];
+    if (random_bytes(&seeds_stack, 64) != 64) {
+        sakshi_error("signing: no random bytes; no key generated", 42);
+        return 0;
+    }
     var sk = fl_alloc(72);
     # Slot 1: Ed25519
     var ed_sk = alloc(64);
     var ed_pk = alloc(32);
     var ed_seed = alloc(32);
-    secret var ed_seed_stack[32];
-    random_bytes(&ed_seed_stack, 32);
-    memcpy(ed_seed, &ed_seed_stack, 32);
+    memcpy(ed_seed, &seeds_stack, 32);
     ed25519_keypair(ed_seed, ed_sk, ed_pk);
     # Slot 2: ML-DSA-65
     var pq_sk = alloc(MLDSA65_SK_BYTES);
     var pq_pk = alloc(MLDSA65_PK_BYTES);
     var pq_seed = alloc(32);
-    secret var pq_seed_stack[32];
-    random_bytes(&pq_seed_stack, 32);
-    memcpy(pq_seed, &pq_seed_stack, 32);
+    memcpy(pq_seed, &seeds_stack + 32, 32);
     mldsa65_keypair_from_seed(pq_seed, pq_pk, pq_sk);
     # Pack
     store64(sk, ed_sk);

@@ -12,8 +12,8 @@
 
 - **Type**: Cyrius library (single-file compilation via `include`)
 - **License**: GPL-3.0-only
-- **Version**: 2.11.3 (2026-10-28)
-- **Language**: [Cyrius](https://github.com/MacCracken/cyrius) 6.7.18 (pin in `cyrius.cyml` `cyrius = "..."` field)
+- **Version**: 2.11.4 (2026-12-21)
+- **Language**: [Cyrius](https://github.com/MacCracken/cyrius) 6.7.24 (pin in `cyrius.cyml` `cyrius = "..."` field)
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
 - **Standards**: [First-Party Standards](https://github.com/MacCracken/agnosticos/blob/main/docs/development/applications/first-party-standards.md)
@@ -26,16 +26,16 @@ Ten repos pin `[deps.libro]` directly (verified 2026-10-28 against the sibling c
 ## Current State
 
 - **Source**: 21 library modules in `[lib] modules` + 1 opt-in module (`src/tpm_anchor.cyr` behind `-D LIBRO_TPM`); `cyrius deps` resolves stdlib + sigil + patra (agnosys dropped at the agnosys → agnodrm decomposition — TPM now sourced from sigil ≥ 3.9.0)
-- **Benchmarks**: 33 across three binaries (`libro_core.bcyr` 18 + `libro_io.bcyr` 12 + `libro_proof.bcyr` 3 — split under cc5 5.4.2's then-16384 fixup-table cap, which cyrius 6.2.0 made growable; `libro_proof` gained `proof_to_json_25` in 2.7.2 once cyrius 6.1.23 cleared the long-standing bench-context hijack)
-- **Fuzz**: 1 harness (`fuzz/fuzz_libro.fcyr`, 12 targets)
-- **Tests**: 848 default / 860 with `-D LIBRO_TPM` (all pass)
-- **Binary**: 994,328 B default (2.11.3, measured; 1,013,312 B with `tpm`). Capacity headroom: `fn_table 3508 / 131072`, `identifiers 95296 / 8388608`, `var_table 1503 / 1048576` (`CYRIUS_STATS=1`). **libro's library modules call no bayan function** (measured at 2.11.0: the canonical-JSON hasher has its own decoder, `json_str_decode` in `src/entry.cyr`); only `fuzz/fuzz_libro.fcyr` calls `json_parse`. The bayan monolith reaches every build anyway through sigil-mldsa's `# Requires` block (it calls bayan's legacy `u256_*` compat names, which only the monolith defines), and DCE removes what nothing calls: 1,791,680 B with `CYRIUS_DCE=0`, 988,864 B with `=1`. **What DCE cannot remove is ~340 KB of `.rodata`** (`string_data` 400,629 vs 58,232 at 6.7.9): since bayan 1.9.0 (folded at cyrius 6.7.13) the monolith's `# Requires` pulls all seven `lib/unicode/` files for its markdown parser, and their tables are top-level string `var`s (~307 KB), which are kept whether or not anything reads them. Code size did not move (558,568 B). The fix is upstream, not a libro manifest edit: sigil-mldsa requiring `bayan-bigint` (it would need the `bayan_u256_*` names), or DCE dropping unreferenced global initializers. See quirk #9 for the auto-include mechanism (always isolate binary-size probes OUTSIDE the project dir).
-- **Distribution artifact**: committed `dist/libro.cyr` + `dist/libro.deps` sidecar — produced by `cyrius distlib`, ~7.7k lines. Since cyrius 6.6.18 the bundle opens with a compile-verified `# Requires` block and the sidecar lists only the stdlib leaves the bundle needs beyond what sigil's and patra's own `# Requires` blocks bring (`hashmap` alone since 2.10.7). CI diffs both files. See `DEPS-PATTERN.md` for the contract.
+- **Benchmarks**: 37 across three binaries (`libro_core.bcyr` 20 + `libro_io.bcyr` 14 + `libro_proof.bcyr` 3 — split under cc5 5.4.2's then-16384 fixup-table cap, which cyrius 6.2.0 made growable; `libro_proof` gained `proof_to_json_25` in 2.7.2 once cyrius 6.1.23 cleared the long-standing bench-context hijack)
+- **Fuzz**: 1 harness (`fuzz/fuzz_libro.fcyr`, 13 targets)
+- **Tests**: 959 default / 971 with `-D LIBRO_TPM` (all pass; the TPM build does not compile at sigil 3.14.9, see Dependencies — 971 is from a copy pinned to sigil 3.13.15)
+- **Binary**: 542,480 B default (2.11.4, measured; 994,328 B at 2.11.3). Capacity headroom: `fn_table 3715 / 131072`, `identifiers 95328 / 8388608`, `var_table 1492 / 1048576` (`CYRIUS_STATS=1`). **libro's library modules call no bayan function** (the canonical-JSON hasher has its own decoder, `json_str_decode` in `src/entry.cyr`); only `fuzz/fuzz_libro.fcyr` calls `json_parse`. The 452 KB drop at 2.11.4 is the toolchain: cyrius 6.7.21 (DC-7) drops globals and literals only dead code names, so the ~307 KB of `lib/unicode/` tables that bayan's `# Requires` pulled in are gone (`string_data` 400,629 → 41,799), and sigil 3.14.0 stopped `sigil-mldsa` requiring bayan at all. 2.11.3's source on the new pins builds to 516,008 B. See quirk #9 for the auto-include mechanism (always isolate binary-size probes OUTSIDE the project dir).
+- **Distribution artifact**: committed `dist/libro.cyr` + `dist/libro.deps` sidecar — produced by `cyrius distlib`, ~8.2k lines. Since cyrius 6.6.18 the bundle opens with a compile-verified `# Requires` block and the sidecar lists only the stdlib leaves the bundle needs beyond what sigil's and patra's own `# Requires` blocks bring (`hashmap` alone since 2.10.7). CI diffs both files. See `DEPS-PATTERN.md` for the contract.
 
 ## Dependencies
 
-- **sigil** — SHA-256, Ed25519, ML-DSA (+ hybrid), hex. Pulled as a THIN sub-surface, NOT the monolithic `dist/sigil.cyr` (2.8.0): `[deps.sigil]` = `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`; TPM (`tpm_seal`/`unseal`/`detect`) behind the optional `tpm` feature (`[deps.sigil_tpm]`). Constant-time compare (`ct_eq*`) comes from stdlib `lib/ct.cyr`, not sigil. See quirk #9.
-- **patra** — SQL-backed storage (pinned v1.16.6 via `[deps.patra]` tag; resolved into `lib/patra.cyr` by `cyrius deps` from upstream `dist/patra.cyr` — `lib/` is gitignored, the tag pin is the contract). Both need the `O_NOFOLLOW` / `O_DIRECTORY` stdlib symbols of cyrius ≥ 6.6.4. **The sigil tag must equal the sigil version the pinned cyrius folds** (6.7.18 folds 3.13.15, the tag; 2.11.0's one-patch-past-the-fold exception is gone). Through cyrius 6.6.10 a consumer that also listed the `sigil` fold (bote) compiled both in one unit, and 3.13.x changed the arity of the ML-DSA sponge helpers — libro 2.10.3's 3.12.18 thin set against the 3.13.4 fold was 5 arity errors in bote. From 6.6.11 the resolver keeps the fold over a thin profile of a stdlib leaf, so such a consumer compiles only the fold, and libro's tag decides only the sigil commit its lock pins. The patra tag equals the patra version the pinned cyrius folds (6.7.18 folds 1.16.6), so the vendored `lib/patra.cyr` is the fold byte for byte and libro tests the same patra bote gets through `dist/libro.cyr`. No `path` line is committed in `cyrius.cyml`. Since cyrius 6.7.6 a default resolve ignores one and builds the tag (with a hint); `CYRIUS_LOCAL=<dep>` builds the sibling checkout into `build/local-deps/lib/`, leaving `lib/` and the lock untouched. **`patrastore_open` refuses before `patra_init()` has run** (2.10.8, `_ps_patra_ready`). Since 2.11.1 it asks patra's public `patra_initialized()` (patra ≥ 1.16.1), so `src/` reads no private patra global. patra 1.16.1 also made `patra_open` refuse in that state on its own, so the suite's `_ps_patra_ready` assertions, not the open assertions, are what pin libro's guard. The test clears patra's private `_patra_inited` to simulate the state.
+- **sigil** — SHA-256, Ed25519, ML-DSA (+ hybrid), hex. Pulled as a THIN sub-surface, NOT the monolithic `dist/sigil.cyr` (2.8.0): `[deps.sigil]` = `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`; TPM (`tpm_seal`/`unseal`/`detect`) behind the optional `tpm` feature (`[deps.sigil_tpm]`). Constant-time compare (`ct_eq*`) comes from stdlib `lib/ct.cyr`, not sigil. See quirk #9. ⚠ **At sigil 3.14.9 the TPM build does not compile**: every 3.14.9 bundle inlines the new `log.cyr` unguarded, so `sigil-mldsa` + `sigil-tpm` declare `const _SIGIL_LOG_MAX` twice, a hard error (its duplicate fns only warn). The fix is sigil's (a guard around `log.cyr`); kybernet combines the same two bundles. sigil 3.14.9 also makes `lib/sakshi.cyr` a required leaf, harmless here since libro's enum is `LIBRO_ERR_*` (quirk #8).
+- **patra** — SQL-backed storage (pinned v1.17.3 via `[deps.patra]` tag; resolved into `lib/patra.cyr` by `cyrius deps` from upstream `dist/patra.cyr` — `lib/` is gitignored, the tag pin is the contract). Both need the `O_NOFOLLOW` / `O_DIRECTORY` stdlib symbols of cyrius ≥ 6.6.4. **The sigil tag must equal the sigil version the pinned cyrius folds** (6.7.24 folds 3.14.9, the tag). Through cyrius 6.6.10 a consumer that also listed the `sigil` fold (bote) compiled both in one unit, and 3.13.x changed the arity of the ML-DSA sponge helpers — libro 2.10.3's 3.12.18 thin set against the 3.13.4 fold was 5 arity errors in bote. From 6.6.11 the resolver keeps the fold over a thin profile of a stdlib leaf, so such a consumer compiles only the fold, and libro's tag decides only the sigil commit its lock pins. The patra tag equals the patra version the pinned cyrius folds (6.7.24 folds 1.17.3), so the vendored `lib/patra.cyr` is the fold byte for byte and libro tests the same patra bote gets through `dist/libro.cyr`. No `path` line is committed in `cyrius.cyml`. Since cyrius 6.7.6 a default resolve ignores one and builds the tag (with a hint); `CYRIUS_LOCAL=<dep>` builds the sibling checkout into `build/local-deps/lib/`, leaving `lib/` and the lock untouched. **`patrastore_open` refuses before `patra_init()` has run** (2.10.8, `_ps_patra_ready`). Since 2.11.1 it asks patra's public `patra_initialized()` (patra ≥ 1.16.1), so `src/` reads no private patra global. patra 1.16.1 also made `patra_open` refuse in that state on its own, so the suite's `_ps_patra_ready` assertions, not the open assertions, are what pin libro's guard. The test clears patra's private `_patra_inited` to simulate the state.
 - **sakshi** — structured tracing (Cyrius stdlib)
 
 No external deps beyond the Cyrius toolchain.
@@ -46,7 +46,7 @@ No external deps beyond the Cyrius toolchain.
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests — expect "848 passed, 0 failed"
+# Run tests — expect "959 passed, 0 failed"
 ./build/libro
 
 # Benchmarks (three binaries — cc5 fixup table limit forced the core/io split
@@ -56,7 +56,7 @@ CYRIUS_DCE=1 cyrius build benches/libro_core.bcyr  build/libro_bench_core  && ./
 CYRIUS_DCE=1 cyrius build benches/libro_io.bcyr    build/libro_bench_io    && ./build/libro_bench_io
 CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./build/libro_bench_proof
 
-# TPM opt-in build — expect "860 passed, 0 failed".
+# TPM opt-in build — expect "971 passed, 0 failed" (does not compile at sigil 3.14.9; see Dependencies).
 # Needs the `tpm` feature on BOTH commands: `cyrius deps` to resolve the
 # optional [deps.sigil_tpm] fold, and `cyrius build` to compile it in.
 # Omit it from `deps` and the build fails with `undefined variable 'TPM_SHA256'`.
@@ -68,8 +68,8 @@ CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./
 # full re-sync restores the honest count. Read the "N deps locked" line to
 # confirm: the invariant is that a `--features tpm` resolve is exactly one MORE
 # than a clean full re-sync — do not memorise the literal, it moves with the
-# stdlib snapshot. At cyrius 6.7.18 the honest default is 117 and tpm is 118.
-# CI runs `cyrius deps` alone (no full sync) and sees 66 / 67. Since 6.7.18 a
+# stdlib snapshot. At cyrius 6.7.24 the honest default is 128 and tpm is 129.
+# CI runs `cyrius deps` alone (no full sync) and sees 61 / 62. Since 6.7.18 a
 # bare `cyrius deps` after a tpm resolve says so itself: "1 file in lib/ is
 # outside the declared footprint", naming lib/sigil_tpm_sigil-tpm.cyr. Since 6.6.20 the
 # lock also keeps the sigil_tpm commit pin once recorded (3 commit-pinned, not
@@ -126,6 +126,7 @@ from findings → post-review benchmarks → docs audit → repeat if heavy.
 - **No magic.** Every op is measurable, auditable, traceable.
 - **Sakshi tracing.** All key operations instrumented via sakshi (stderr profile).
 - **`fl_alloc` for structs with individual lifetimes; `alloc` for long-lived collections.**
+- **`alloc_used()` counts the bump heap only.** `fl_alloc` blocks live in the freelist's own mappings, invisible to it: every hash kept two of them (hasher + SHA-256 context) through 2.11.3 while a test asserted "a streaming append allocates NOTHING" from `alloc_used()`. To count freelist blocks, turn on poison mode (`fl_poison_enable()`), which lists every block handed out, and read `fl_live_count()` before and after (`_t_fl_live_begin` / `_t_fl_live_end` in `src/main.cyr`). Measure both before claiming a path keeps nothing.
 - **`str_from` / `str_new` wrap pointers, they don't copy.** If the cstr comes from an ephemeral buffer (patra result set, file-read buffer), copy before wrapping. See `_ps_copy_cstr` in `src/patra_store.cyr` and Finding 1 of `docs/audit/2026-04-19-audit.md`.
 - **`match` is a reserved keyword** — don't use as a variable name.
 - **Globals for workaround state.** cc3 clobbered locals across calls; cc5 is better but not perfect. When in doubt, global.
@@ -133,20 +134,20 @@ from findings → post-review benchmarks → docs audit → repeat if heavy.
 ## Project Structure
 
 ```
-src/main.cyr            Entry point — 231 test functions (848 / 860 assertions) +
+src/main.cyr            Entry point — 239 test functions (959 / 971 assertions) +
                         21 module includes (+ tpm_anchor behind -D LIBRO_TPM)
 src/*.cyr               Library modules (21 files: error, hasher, entry, verify,
                         query, retention, chain, store, export, review, merkle,
                         signing, anchoring, timestamping, proof, kernel_audit,
                         file_store, chain_io, patra_store, streaming, proof_json)
                         + src/tpm_anchor.cyr (opt-in)
-benches/libro_core.bcyr 18 core benchmarks (crypto/chain/merkle/sign/batch)
-benches/libro_io.bcyr   12 i/o benchmarks (export/review/anchor/stream/filestore)
+benches/libro_core.bcyr 20 core benchmarks (crypto/chain/merkle/sign/batch/streaming append)
+benches/libro_io.bcyr   14 i/o benchmarks (export/review/anchor/stream/filestore/patrastore)
 benches/libro_proof.bcyr 3 proof-path benchmarks (build unsigned/signed + to_json)
 dist/libro.cyr          Consumer distribution artifact (cyrius distlib)
 fuzz/fuzz_libro.fcyr    Fuzz harnesses (no-crash assertions)
 tests/                  patra_uninit.cyr — standalone PatraStore-before-patra_init repro, run in CI
-lib/                    Vendored Cyrius stdlib + patra v1.16.6 bundle
+lib/                    Vendored Cyrius stdlib + patra v1.17.3 bundle
 build/                  Compiled binaries (gitignored)
 scripts/version-bump.sh Syncs VERSION + cyrius.cyml
 docs/                   Architecture, guides, compliance, ADRs, audit reports
@@ -176,7 +177,7 @@ docs/ (when earned):
 
 ## CI / Release
 
-- **Toolchain pin**: `cyrius` field inside `cyrius.cyml` (currently `cyrius = "6.7.18"`). CI and release workflows extract it via `grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed ...` — no separate toolchain file, no hardcoded version strings in YAML.
+- **Toolchain pin**: `cyrius` field inside `cyrius.cyml` (currently `cyrius = "6.7.24"`). CI and release workflows extract it via `grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed ...` — no separate toolchain file, no hardcoded version strings in YAML.
 - **Manifest**: `cyrius.cyml` (was `cyrius.toml` through v1.0.4; renamed in 1.1.0 to match first-party convention).
 - **DCE**: every `cyrius build` in CI and release runs with `CYRIUS_DCE=1`. Binary size is a release metric.
 - **Tag filter**: release workflow triggers on `tags: ['[0-9]*']` — semver-only.
@@ -194,7 +195,7 @@ docs/ (when earned):
 - Do not hardcode Cyrius version in CI YAML — read the `cyrius = "..."` field from `cyrius.cyml`
 - **Do not write history into `cyrius.cyml`.** It is a manifest, not a ledger or a changelog. Comments there state present rules only (why an order matters, why a dep is thin or optional); version narratives, incident write-ups, dated measurements and cross-references belong in CHANGELOG, this file or `docs/audit/`. Cleaned 234 → 139 lines at 2.10.2.
 
-## Known Cyrius Compiler Quirks (6.7.18)
+## Known Cyrius Compiler Quirks (6.7.24)
 
 > ## ⚠️ BIG NOTE — sigil needs `lib/thread_local.cyr` before it (or SIGILL)
 >
@@ -335,4 +336,5 @@ Quirks still worth knowing:
 - **Constant-fold arithmetic (`_cfo` rewind class) — fixed across 6.4.74 / 6.4.80 / 6.4.81.** Through 6.4.79 a constant expression in the PEXPR tier (`+ - & | ^`) **silently discarded its left operand** whenever a literal subtraction produced a *negative* intermediate: `1 - 2 + 3` evaluated to `5`, `1 - 2 | 3` to `3`. Non-negative intermediates were always right, so it hid — 40 of 400 systematic 3-term expressions were wrong at 6.4.79, with every upstream gate green. 6.4.74 fixed the same mechanism one tier down (`PARSE_TERM`, 17 sites), 6.4.80 the PEXPR tier (16 sites), 6.4.81 a fourth occurrence under struct operator overloading. **libro was never affected** — a comment/string-stripped scan of `src/`, `benches/` and `fuzz/` at the 2.8.3 bump found zero expressions of the failing shape, and the suite reported an identical 502/514 either side. Worth remembering as a *method* note: the bug was found by running the compiler, not reading it, and a passing suite was not evidence — if you ever suspect miscompiled arithmetic, grep for the expression **shape**, don't trust the tests.
 - **`fn_table` > 8192 side-table corruption + the 1/4-cleared DCE `live[]` bitmap** — P0, fixed in 6.4.75; the fn_table ceiling now reports against 32768. libro sits at `fn_table 2167 / 32768` (`CYRIUS_STATS=1`), so it was never in range, but any harness that grows past 8192 fns on a pre-6.4.75 toolchain had non-deterministic DCE and six corrupt fn-indexed tables.
 - **Silent-semantics fixes in the 6.7.x line — libro never affected.** Three compile-clean changes that alter what existing code computes: (a) before 6.7.3 the lexer **dropped a lone `!`**, so `if (!ok)` ran as `if (ok)`; (b) 6.6.10–6.7.8 the run-time constant fold **dropped a unary `-` on a named constant** (enum or `const`) **or any unary `~`** when an operator and an integer literal followed — `-K + 10` was 15, `~5 * 2` was 10 (fixed 6.7.9; a unary minus on a literal, `-1 + x`, was always right); (c) 6.7.9 stopped a typed `*T` pointer's element step leaking through operators (`(p & ~7) + 1`). A comment- and string-stripped scan of `src/`, `benches/`, `fuzz/` and `tests/` at the 2.11.0 bump found no lone `!`, no unary `-` on a named constant before an operator, no unary `~` before one, and no typed `*T` at all. Same method as the `_cfo` entry above: grep the shape, because the suite passes either way.
+- **Silent-semantics changes in 6.7.19–6.7.24 — libro never affected.** The 6.7.23 repair release changed values with no message: `f32` arithmetic beside a float literal and `f32`→`f64` widening, `fmt_float`'s digits, strict UTF-8 in regex / Unicode / niyama, `mod` covering globals and constants, struct `*` `/` chains grouping left to right, `callptr` passing structs. It also stops the build on an unknown `#derive(..)` word, `for x in` over a slice, or a `const` declared twice (the sigil 3.14.9 TPM break is that rule meeting two bundles). The stripped scan at the 2.11.4 bump (`src/`, `benches/`, `fuzz/`, `tests/`) found no float, `mod`, `use`, `impl`, `for … in`, `#inline`, generic or `asm`; all 28 `#derive` lines are `#derive(accessors)`; the one `fncall3` passes pointers; no top-level name collides with 6.7.24's new stdlib names; none of the 144 functions libro calls changed arity. The suite needs cyrius ≥ 6.7.21 (`fl_live_count`).
 - **Silent-semantics changes in 6.7.10–6.7.18 — libro never affected.** Compile-clean changes that alter what existing code computes: narrow (`u8`/`u16`/`u32`/`f32`) struct fields, args, globals and derefs now take their width (6.7.10, 6.7.16); `Str` methods on a literal (`x.eq("lit")`, `.contains`, `.cat`, `.starts_with`, `.ends_with`) read garbage before 6.7.14; a constant-initialized global no longer re-stores at startup, so a `var r = f();` *before* a `var G = C;` that `f` writes now keeps the write (6.7.14 FE-15); a constant redeclaration folds (6.7.16 ZN-1). The stripped scan at the 2.11.1 bump (32 files) found no narrow or typed annotation, no `Str` method-call syntax, no duplicate top-level `var`, and every harness's `var r = main();` as its file's last declaration.

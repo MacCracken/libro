@@ -145,6 +145,18 @@ fn bench_patrastore_load_all_50(ignored) {
     return 0;
 }
 
+# 2.11.4: verifying the store two ways: load every row and verify the vec, or
+# walk the rows one scratch entry at a time.
+fn bench_patrastore_load_verify_50(ignored) {
+    patrastore_load_and_verify(_b_ps_query);
+    return 0;
+}
+
+fn bench_patrastore_verify_streamed_50(ignored) {
+    patrastore_verify_streamed(_b_ps_query);
+    return 0;
+}
+
 fn bench_patrastore_by_source_50(ignored) {
     patrastore_by_source(_b_ps_query, str_from("svc-bench"));
     return 0;
@@ -267,6 +279,14 @@ fn main() {
     var b12 = bench_new("patra_by_source_50");
     bench_run(b12, &bench_patrastore_by_source_50, 50);
     vec_push(benches, b12);
+
+    var b13 = bench_new("patra_load_verify_50");
+    bench_run(b13, &bench_patrastore_load_verify_50, 50);
+    vec_push(benches, b13);
+
+    var b14 = bench_new("patra_verify_streamed_50");
+    bench_run(b14, &bench_patrastore_verify_streamed_50, 50);
+    vec_push(benches, b14);
 
     println("");
     bench_report_all(benches);

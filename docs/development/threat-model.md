@@ -1,6 +1,6 @@
 # Libro Threat Model
 
-**Last updated:** 2026-10-28 (libro 2.11.3)
+**Last updated:** 2026-12-21 (libro 2.11.4)
 **Status:** Living document — updated on material change to trust
 boundaries or defended classes.
 
@@ -210,12 +210,14 @@ Two later classes in the same family are covered separately: T15
 file, or truncated input to crash or hang the parser / verifier.
 
 **Mitigation:**
-- Fuzz harness (`fuzz/fuzz_libro.fcyr`, 12 targets)
+- Fuzz harness (`fuzz/fuzz_libro.fcyr`, 13 targets)
   asserts no-crash on random inputs across `sha256`, `hex_decode`,
   `der_parse`, `entry_create`, `chain_ops`, `sig_verify`,
   `json_parse`, `topic_match`, `chain_import`,
   `filestore_verify_streamed`, `canonical_json_hash`,
-  `proof_from_json`.
+  `proof_from_json` and, since 2.11.4, `patrastore_streamed` (stores
+  of random cells through `patrastore_verify_streamed` and
+  `patrastore_each`).
 - `filestore_verify_streamed` uses a bounded 64KB buffer per chunk
   — unbounded-memory DoS is not possible.
 - Lines > 64KB return an explicit error rather than continuing.
@@ -264,6 +266,12 @@ swap, or memory scan.
   `getrandom(2)` replaces the prior `/dev/urandom` open/read/close
   path; cleaner under Landlock policies that block `/dev/urandom`
   traversal.
+- **A failed draw makes no key** (2.11.4). The keygens ignored
+  `random_bytes`'s answer through 2.11.3, so a getrandom denied by
+  seccomp gave a key derived from stack leftovers. Each now returns 0.
+  The draw stays blocking: a key waits for a seeded CRNG. Entry and
+  anchor ids are the other case: they only have to be unique, draw
+  with `GRND_INSECURE` and never wait or exit (2.11.4).
 
 **Residual:** libro does not memlock the key pages; the OS may
 swap them. libro does not defend against pre-zeroize memory reads.
@@ -338,7 +346,7 @@ CREATE TABLE / CREATE INDEX DDL, from fixed identifiers.
 **Residual:** A bug in patra's parameter-binding could bypass.
 patra has its own fuzz harnesses (SQL among them) and test suite;
 libro pins a specific patra tag (`[deps.patra] tag` in
-`cyrius.cyml`, 1.16.6 at libro 2.11.2) so an upstream regression is
+`cyrius.cyml`, 1.17.3 at libro 2.11.4) so an upstream regression is
 detectable.
 
 ### T11 — Concurrent-access corruption (MITIGATED for FileStore)
@@ -557,25 +565,27 @@ The equivalent discipline is enforced through:
 
 ## Supply chain
 
-- **Cyrius toolchain pin** in `cyrius.cyml` `cyrius = "6.7.18"`.
+- **Cyrius toolchain pin** in `cyrius.cyml` `cyrius = "6.7.24"`.
   CI reads this field and installs the exact toolchain via the
   canonical `scripts/install.sh` flow. No wildcard ranges.
-- **sigil pin** in `cyrius.cyml` `[deps.sigil] tag = "3.13.15"`.
+- **sigil pin** in `cyrius.cyml` `[deps.sigil] tag = "3.14.9"`.
   `cyrius deps` resolves deterministically. Pins libro to sigil's
   full FIPS 204 ML-DSA stack. The pin names a **thin sub-surface**
   (`dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`), not the
   monolithic bundle — a narrower attack surface as well as a smaller
   binary, since the unused x509/RSA/authenticode fold is never linked.
-- **sigil TPM pin** in `cyrius.cyml` `[deps.sigil_tpm] tag = "3.13.15"`,
+- **sigil TPM pin** in `cyrius.cyml` `[deps.sigil_tpm] tag = "3.14.9"`,
   marked `optional` and gated behind the `tpm` feature. With the
   feature off it is not cloned, copied, or compiled — the default
   build carries **no TPM surface at all**, rather than a DCE-stripped
   one. Opt in via `cyrius deps --features tpm` + `-D LIBRO_TPM`.
-- **patra pin** in `cyrius.cyml` `[deps.patra] tag = "1.16.6"`.
+  ⚠ At 3.14.9 that build does not compile: both sigil bundles inline
+  an unguarded `log.cyr` (CHANGELOG `[2.11.4]`, *Known issue*).
+- **patra pin** in `cyrius.cyml` `[deps.patra] tag = "1.17.3"`.
   Same as above. Pins the prepared-statement / group-commit /
   STR-btree feature set.
 - **Tag pins are the contract.** The sigil and patra tags equal the
-  versions cyrius 6.7.18 folds (sigil 3.13.15, patra 1.16.6), so
+  versions cyrius 6.7.24 folds (sigil 3.14.9, patra 1.17.3), so
   libro tests the same code a consumer of `dist/libro.cyr` compiles.
   `cyrius.lock` is gitignored; CI and release resolve from the tags
   with `cyrius deps`.
@@ -584,8 +594,8 @@ The equivalent discipline is enforced through:
   the canonical-JSON hasher has its own decoder (`json_str_decode`,
   `src/entry.cyr`) and FileStore and chain import share libro's own
   strict JSONL parser, so no bayan parser sits on the integrity
-  path. bayan still reaches every build through the `# Requires`
-  block of `dist/sigil-mldsa.cyr`, which uses its `u256_*` helpers.
+  path. Since sigil 3.14.0 `dist/sigil-mldsa.cyr` no longer requires
+  bayan either.
 - **Zero third-party deps** beyond the Cyrius toolchain + sigil +
   patra. No transitive dependency graph to audit. (`agnosys` was
   dropped in 2.7.5, when the TPM primitives were re-sourced from
@@ -613,3 +623,7 @@ backend agnosys → sigil `dist/sigil-tpm.cyr`; constant-time compare
 attributed to stdlib `lib/ct.cyr`; T1 / T4 / T5 / T10 / T14 and the
 supply-chain pins refreshed to cyrius 6.7.18, sigil 3.13.15, patra
 1.16.6.
+
+2.11.4 (2026-12-21): T6 records the keygen refusal on a failed draw
+and the id draw that never waits; supply-chain pins refreshed to
+cyrius 6.7.24, sigil 3.14.9, patra 1.17.3.

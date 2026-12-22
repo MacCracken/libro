@@ -155,8 +155,16 @@ fn ts_request_generate_nonce(r) {
     # (nonces aren't strictly secret, but a stale-stack-buffer
     # read should never reveal the nonce material to an attacker
     # observing later stack frames).
+    #
+    # 2.11.4: a draw that does not fill the buffer returns 0 and leaves the
+    # request without a nonce. Through 2.11.3 the answer was ignored, and a
+    # failed getrandom produced a nonce of stack leftovers that a replayed
+    # response could be made to match.
     secret var nonce_buf[16];
-    random_bytes(&nonce_buf, 16);
+    if (random_bytes(&nonce_buf, 16) != 16) {
+        sakshi_error("timestamping: no random bytes; no nonce", 39);
+        return 0;
+    }
     ts_request_set_nonce(r, hex_encode_str(&nonce_buf, 16));
     return r;
 }

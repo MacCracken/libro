@@ -13,7 +13,7 @@ Libro provides an append-only, SHA-256 hash-linked audit chain where every event
 libro (Cyrius library, single-file compilation)
   ├── 21 library modules under src/ + 1 opt-in (src/tpm_anchor.cyr, -D LIBRO_TPM)
   ├── SHA-256 (FIPS 180-4) + Ed25519 (RFC 8032) via sigil
-  ├── SQL persistence via patra (v1.16.6 bundled)
+  ├── SQL persistence via patra (v1.17.3 bundled)
   ├── Nested scalar-aware canonical JSON hashing
   ├── Distribution artifact: committed dist/libro.cyr per DEPS-PATTERN.md
   └── CI-enforced gates: manifest completeness, raw-offset guards,
@@ -37,14 +37,15 @@ Consumers:
 - **Storage backends**
   - `MemoryStore` — in-memory with streaming verification
   - `FileStore` — append-only JSON Lines with flock locking
-  - `PatraStore` — SQL-backed via patra, indexed queries
+  - `PatraStore` — SQL-backed via patra, indexed queries, a one-entry-at-a-time verify that keeps nothing
 - **Chain rotation** — archive old entries, link new chain to previous head
 - **Auto-rotation** — capacity-based rotation with overflow archive tracking
 - **Batch append** — `chain_append_batch` for N entries in one rotation check
+- **Streaming chains** — keep only the head; append on the global heap, into a reused scratch (`chain_append_nokeep`), or into a caller's allocator (`chain_append_a`), and undo a refused write with `chain_rewind`
 - **Composable queries** — filter by source, severity, agent, action, time range (ANDed)
 - **Export** — JSON Lines and CSV to any file descriptor
 - **Chain import/export** — portable JSONL snapshot round-trip (`chain_export` / `chain_import`)
-- **Streamed verification** — `filestore_verify_streamed` bounded-memory over large files
+- **Streamed verification** — `filestore_verify_streamed` bounded-memory over large files; `patrastore_verify_streamed` / `patrastore_each` read a PatraStore one entry at a time
 - **Retention policies** — keep N, keep by duration, keep after timestamp; PCI DSS / HIPAA / SOX / GDPR presets
 - **Merkle tree** — O(log N) inclusion proofs, RFC 9162 consistency proofs, canonical roots
 - **Ed25519 signatures** — per-entry signing via sigil, key rotation via `key_id`
@@ -58,8 +59,8 @@ Consumers:
 ## Coverage
 
 - **373 inline tests** across unit / integration / layout-invariant / gap coverage
-- **33 benchmarks** across three bench binaries (`libro_core` 18 + `libro_io` 12 + `libro_proof` 3)
-- **12 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, proof_from_json)
+- **37 benchmarks** across three bench binaries (`libro_core` 20 + `libro_io` 14 + `libro_proof` 3)
+- **13 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, proof_from_json, patrastore_streamed)
 - **CI history** — each run emits bench rows to `bench-history.csv` tagged with commit SHA, retained as a workflow artifact
 
 ## Quick Start
@@ -71,7 +72,7 @@ cyriusup install "$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/.*"([
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests (848 assertions default / 860 with -D LIBRO_TPM, 0 failures expected)
+# Run tests (959 assertions default / 971 with -D LIBRO_TPM, 0 failures expected)
 ./build/libro
 
 # Run benchmarks
@@ -79,7 +80,7 @@ CYRIUS_DCE=1 cyrius build benches/libro_core.bcyr  build/libro_bench_core  && ./
 CYRIUS_DCE=1 cyrius build benches/libro_io.bcyr    build/libro_bench_io    && ./build/libro_bench_io
 CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./build/libro_bench_proof
 
-# Run fuzz (12 targets, no-crash assertions, ~10 s)
+# Run fuzz (13 targets, no-crash assertions, ~10 s)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && timeout 30 ./build/fuzz_libro
 ```
 
@@ -145,13 +146,13 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 ## Project structure
 
 ```
-src/main.cyr             Entry point + 848/860 inline tests (default / LIBRO_TPM)
+src/main.cyr             Entry point + 959/971 inline tests (default / LIBRO_TPM)
 src/*.cyr                21 library modules + src/tpm_anchor.cyr (opt-in via -D LIBRO_TPM)
 benches/libro_core.bcyr  18 core benchmarks (sha256/chain/merkle/sign/PQ/hybrid)
 benches/libro_io.bcyr    12 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
 benches/libro_proof.bcyr  3 proof-path benchmarks (unsigned + signed + to_json)
 benches/bench_history.cyr Opt-in CSV history emitter (LIBRO_BENCH_HISTORY env var)
-fuzz/fuzz_libro.fcyr    1 harness, 12 fuzz targets
+fuzz/fuzz_libro.fcyr    1 harness, 13 fuzz targets
 dist/libro.cyr          Consumer distribution artifact (cyrius distlib, committed)
 lib/                    Vendored stdlib copies + sigil + patra bundles
 scripts/version-bump.sh Syncs VERSION + cyrius.cyml version field

@@ -10,7 +10,7 @@ install is:
 cyriusup install "$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/.*"([^"]+)".*/\1/')"
 ```
 
-As of this release the pin is **6.7.18**. If you've just cloned libro fresh,
+As of this release the pin is **6.7.24**. If you've just cloned libro fresh,
 run `cyrius deps` once to populate `lib/` (gitignored). Libro
 resolves a **thin** sigil surface (`lib/sigil-mldsa.cyr` plus
 `lib/sigil_{sha_ni,sha256,hex}.cyr`) rather than the monolithic
@@ -26,7 +26,7 @@ cd libro
 # Build (CYRIUS_DCE=1 matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests — expect "848 passed, 0 failed"
+# Run tests — expect "959 passed, 0 failed"
 ./build/libro
 ```
 

@@ -5,6 +5,272 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.11.4] - 2026-12-21
+
+**The three open issues are repaired, and the toolchain moves to cyrius 6.7.24 with sigil
+3.14.9 and patra 1.17.3.** An entry id no longer waits for the kernel CRNG or ends the
+process; an append can build its entry in the caller's allocator; the PatraStore can be
+verified one entry at a time. Fixing those turned up two defects in the same class, both
+fixed here: the keygens and the timestamp nonce ignored a failed `getrandom`, and every
+hash kept two freelist blocks for the life of the process. No preimage, proof or signature
+format changes, so everything 2.11.3 wrote verifies unchanged.
+
+⚠ **The `-D LIBRO_TPM` build does not compile at sigil 3.14.9.** sigil 3.14.9 inlines its
+new `log.cyr` into every bundle without a guard, so `sigil-mldsa` and `sigil-tpm` in one
+compilation unit declare `const _SIGIL_LOG_MAX` twice, which cyrius refuses. The default
+build is unaffected. See *Known issue* below.
+
+### Fixed: `uuid_v4` waited for the CRNG, and could end the process (issue 2026-11-01, from kybernet)
+
+- **An entry id draws without waiting.** `uuid_v4` called `random_bytes`, getrandom with
+  flags 0, which blocks until the kernel CRNG is seeded: 870 to 914 ms at kybernet's first
+  service start in PID 1 on an aarch64 board with no hardware RNG. It now asks with
+  `GRND_INSECURE`, which never blocks (Linux 5.6+; the other targets' getrandom does not
+  wait after boot). Anything short of 16 bytes retries with the blocking draw, so a kernel
+  before 5.6, which answers `-EINVAL` to the flag, waits as before.
+- **The decision, and why.** The issue asked libro to choose: an unpredictable id that the
+  chain's integrity rests on, or an id that only has to be unique. It is the second. The id
+  is published in every serialized form (JSONL, the patra `id` column, exports, proof
+  JSON) and hashed as the first 16 bytes of the preimage like any other field. The chain is
+  tamper-evident through SHA-256 linkage, signed tree heads and anchors, and anyone who can
+  write the store chooses the id anyway. The old comment, "a predictable UUID would make
+  the audit chain forgeable", was wrong, and it is gone. `anchoring.cyr`'s anchor id is the
+  same case, so there is still one function.
+- **No more `sys_exit(74)`.** When every draw fails (getrandom denied by seccomp, or
+  absent), the id is SHA-256 of a per-process counter, the pid, the wall and monotonic
+  clocks and a stack address, with the v4 bits set. One `sakshi_warn` per process says so.
+  In PID 1 the old exit was a kernel panic over one audit id.
+- `_uuid_src` records where the last id came from: 1 the OS RNG, 2 the fallback.
+
+### Fixed: the keygens and the timestamp nonce ignored a failed draw
+
+Found while deciding the above: the same `random_bytes` call in `signing.cyr` and
+`timestamping.cyr` never checked its answer.
+
+- **`signing_key_generate`, `_mldsa` and `_hybrid` return 0 when the draw does not fill the
+  seed.** Through 2.11.3 a failed getrandom left the seed as whatever the stack held, and
+  the key derived from it was one an attacker could derive too. Each now draws before it
+  allocates and refuses with a `sakshi_error`. The draw stays blocking: a key waits for a
+  seeded CRNG. ⚠ A caller that uses the result unchecked now faults on 0 instead of
+  holding a predictable key.
+- The hybrid keygen draws both seeds in one 64-byte call. Two draws gave the second check
+  no test that could reach it: any denial that fails the second draw fails the first.
+- **`ts_request_generate_nonce` returns 0 and sets no nonce** when the draw fails. It used
+  to set a nonce of stack leftovers.
+
+### Added: an append whose entry lives in the caller's allocator (issue 2026-11-05, from agnostic)
+
+agnostic gives each request an arena, and `chain_append` built each audit entry on the
+global heap, which never frees: 176 B of bump heap per append plus the 88 B struct,
+measured. `chain_append_nokeep` allocates nothing but returns only the head hash, and
+agnostic needs the entry to store it and copy it into its ring.
+
+- **`chain_append_a(a, c, severity, source, action, details)`.** On a streaming chain the
+  entry is built by the new `entry_new_in` in one block from Allocator `a`: the struct, its
+  timestamp, its hash, its algorithm name and a copy of its prev hash
+  (`entry_in_size(plen)` bytes: 352 for a 64-character prev, 288 for the first entry). The
+  chain copies the new head into two slots it owns, so the caller can reset `a` as soon as
+  the entry is persisted. On a retaining chain, or with `a == 0`, it is `chain_append`: a
+  chain that keeps its entries cannot keep them in memory the caller resets. It returns 0
+  when `a` refuses the block, and the chain is unchanged. ⚠ Never `entry_free` its entry:
+  it is arena memory, not a freelist block.
+- **`chain_rewind(c, e)`** puts the head back on `e`'s predecessor after the store refused
+  `e`. agnostic did this with `chain_set_prev_hash(c, entry_prev_hash(e))`, which with an
+  arena entry would leave the chain pointing into the arena after the reset. `e` must be
+  the latest append (its hash is the head, or on a retaining chain it is the last entry,
+  which is dropped); anything else returns 0. Each call moves the head back one entry.
+- **`patrastore_append` allocates nothing.** It formatted the id into a fresh 37-byte
+  buffer and boxed an absent agent id with `str_from("")`: 72 B a row. The id is now
+  formatted on the stack by the new `uuid_format_into`.
+- Measured: an audited request (`chain_append_a`, `patrastore_append`, arena reset) keeps
+  0 bytes of bump heap and 0 freelist blocks. `chain_set_prev_hash` still works with
+  `chain_append` entries, which live on the global heap.
+
+### Added: a streaming read of the PatraStore (issue 2026-11-05, from agnostic)
+
+`patrastore_load_all` copies every field of every row onto the global heap, so verifying
+the trail at open kept it resident for the life of the process.
+
+- **`patrastore_each(s, visit, ctx)`** calls `visit(ctx, e, index)` for every stored entry,
+  in load order. `e` is one scratch entry whose fields are Str boxes over patra's result
+  cells, valid only during the call. It returns the count visited, or a
+  `LIBRO_ERR_STORE` error object; `visit` returns non-zero to stop. agnostic's verdict walk,
+  ring seeding and head seeding fit in one pass.
+- **`patrastore_verify_streamed(s)`** checks what `patrastore_load_and_verify` checks, in
+  the same order (the genesis, each self-hash, each link), and fails at the same index. It
+  returns the count, or the first `LIBRO_ERR_INTEGRITY` error. The error's hashes are
+  copies, so it outlives the walk.
+- **Measured at 100,000 entries** (key=value details, 5800H): load-and-verify keeps
+  42.9 MB of bump heap and leaves 57.7 MB resident after the walk; the streamed verify
+  keeps 0 bytes and leaves 2.7 MB, the same as a process that never read the store. Time is
+  the same (about 405 ms each).
+- ⚠ **What this does not bound: patra's result set.** patra has no cursor and no `OFFSET`,
+  so `SELECT *` holds every row for the length of the walk, 2,560 B each (ten 256-byte STR
+  slots), and frees it at the end. Peak resident at 100,000 entries is 253 MB streamed and
+  308 MB loaded. A bounded walk needs a row cursor in patra (roadmap, 2.x.x). The
+  roadmap's ranged-read item also assumed `OFFSET`; it now says patra has none.
+
+### Fixed: every hash kept two freelist blocks
+
+- `hasher_new` takes a 16-byte hasher and sigil's 144-byte SHA-256 context from the
+  freelist, and nothing gave them back: every entry hash and verify, Merkle node, anchor and
+  tree head kept both. Both finalize functions now release them. Measured: verifying 100,000
+  stored entries left 30 MB resident after the walk, now none.
+- **Why nothing caught it.** The freelist maps its own memory, and the 2.10.0 assertion
+  "a streaming append allocates NOTHING" reads `alloc_used()`, which counts only the bump
+  heap. Every streaming append, kybernet's in PID 1 included, kept both blocks. The new
+  tests count freelist blocks directly: poison mode lists the blocks handed out and not
+  returned, and `fl_live_count()` reads the list.
+- **`entry_verify` hashes into the stack.** It allocated a digest, a hex string and a Str
+  box, 112 B, per call through `entry_compute_hash`. Same digest, same constant-time
+  comparison. It returns 0 for an entry with no stored hash instead of faulting.
+- `chain_from_entries` allocates the same 64 bytes as `chain_new`. It allocated 40, so a
+  chain made there and switched to streaming read its scratch slots past the block. No
+  test pins this one.
+
+### Changed: toolchain and dependencies
+
+- **cyrius 6.7.18 → 6.7.24, sigil 3.13.15 → 3.14.9, patra 1.16.6 → 1.17.3.** Both tags
+  equal the versions 6.7.24 folds, and the vendored `lib/patra.cyr` is the fold byte for
+  byte. The default lock is 128 deps (117 at 6.7.18).
+- **The binary is 452 KB smaller**, all from the toolchain: 2.11.3's source on the new pins
+  builds to 516,008 B against 994,328 B. cyrius 6.7.21 (DC-7) drops globals and literals
+  that only dead code names, so the ~307 KB of `lib/unicode/` tables that bayan's
+  `# Requires` pulled in are gone. `string_data` 400,629 → 41,799. The roadmap's 2.x.x item
+  for them is closed. sigil 3.14.0 also stopped `sigil-mldsa` requiring bayan.
+- sigil 3.14.x: the 3.14.1 audit's repairs (157 findings); no more computing with tables a
+  program's `alloc_reset()` has handed back (3.14.5, HIGH); the sha-ni leaf-7 check (3.14.6).
+  libro's default build compiles against it with no source change and no warning, and the
+  suite gives the same answers. 3.14.9 makes `lib/sakshi.cyr` a required leaf; libro
+  already includes it, and its renamed `LIBRO_ERR_*` enum (2.8.2) does not collide with
+  sakshi's bare `ERR_*`.
+- patra 1.17.x: new databases are created `0600`, anything after the end of a statement is
+  `PATRA_ERR_SYNTAX`, and a statement whose lock cannot be had fails. libro's SQL is one
+  statement per call and binds every value.
+- 6.7.19–6.7.24's compile-clean behaviour changes (`f32` arithmetic and widening,
+  `fmt_float`, strict UTF-8 in regex and Unicode reads, `mod` scoping, struct operator
+  grouping, `callptr` struct passing): see *Verification* for the scan.
+
+### Known issue: the TPM opt-in build
+
+`cyrius deps --features tpm` resolves, and `cyrius build --features tpm -D LIBRO_TPM`
+fails with `const '_SIGIL_LOG_MAX' is declared twice` (`lib/sigil_tpm_sigil-tpm.cyr:54`).
+Its duplicate functions only warn, as `_sigil_random_fill` always has. sigil's own 3.14.3
+notes say two of its bundles do not combine. The fix is sigil's: a guard around `log.cyr`
+in its bundles. kybernet, which also combines `sigil-mldsa` and `sigil-tpm`, meets the same
+error when it moves to 3.14.9. This release's changes were verified under `-D LIBRO_TPM`
+on a copy of the tree with both sigil tags at 3.13.15: 971 passed, 0 failed.
+
+### Tests
+
+**848 → 959 default (+111); 860 → 971 with `-D LIBRO_TPM`, verified as above.** Eight new
+test functions:
+
+- `test_uuid_v4_without_getrandom` forks a child that installs its own seccomp filter,
+  checks the filter took, and reports through a pipe. Three filters: every getrandom fails;
+  only a blocking draw fails; `GRND_INSECURE` answers `EINVAL` like a pre-5.6 kernel. It
+  covers the fallback id, both keygen refusals, the nonce refusal, and that keys never take
+  the non-blocking draw. A host with no seccomp (qemu-user) prints SKIP.
+- `test_chain_append_a` and `test_chain_rewind` reset and zero the arena between appends,
+  so a chain that kept a pointer into it reads `""` and fails by name. They also check that
+  an arena entry hashes as `entry_new`'s does. Head comparisons are null-safe, so a
+  regression that leaves no head fails an assertion instead of faulting the suite.
+- `test_entry_verify_whole_hash` changes one character of the stored hash at each of the 64
+  positions, and tries it one character short and one long.
+- `test_patrastore_append_allocates_nothing` and `test_patrastore_streamed_read` cover
+  every field shape (empty details, JSON numbers, an agent id, an empty algorithm column),
+  an edited row and a deleted genesis against the load path, and the bytes each read keeps.
+- `test_hashing_keeps_no_freelist_block` and `test_patrastore_keeps_no_freelist_block`
+  count freelist blocks in poison mode.
+
+**Mutation-checked.** Each mutation, applied alone to the final tree, fails the suite by
+name:
+
+| Mutation | Fails |
+|---|---|
+| `uuid_v4` draws blocking first | 1 |
+| no blocking retry after `GRND_INSECURE` | 1 |
+| `sys_exit(74)` instead of the fallback | 8 |
+| a constant fallback id | 1 |
+| ed25519 / hybrid keygen ignore the draw | 2 / 2 |
+| ML-DSA keygen takes `GRND_INSECURE` | 2 |
+| the nonce ignores the draw | 2 |
+| `chain_append_a` keeps the entry's hash Str as the head | 2 |
+| `chain_append_a` never uses the arena | 7 |
+| one head slot instead of two | 1 |
+| `entry_new_in` points at prev instead of copying it | 1 |
+| `chain_rewind` keeps the prev pointer | 1 |
+| `chain_rewind` takes any entry (streaming) / drops any last entry (retaining) | 5 / 1 |
+| `entry_verify` compares 63 of the 64 characters | 3 |
+| `patrastore_append` allocates the id | 1 |
+| the streamed verify skips linkage / never advances prev | 1 / 7 |
+| its error points into the result set | 1 |
+| no empty-algorithm fallback / empty agent kept | 2 / 1 |
+| `patrastore_each` ignores a stop | 1 |
+| finalize keeps the hasher (`_into` / hex) / the context | 6 / 3 / 7 |
+
+Two rows came from the sweep finding a test that could not fail. The 63-character
+comparison passed every existing test, because tampering an entry changes its whole hash;
+`test_entry_verify_whole_hash` is the fix. The hybrid keygen's second seed check was
+unreachable by any filter, which is why it now draws once. One mutation survives by
+design: dropping only the fallback's counter, which the two clocks still cover.
+
+### Fuzz
+
+`fuzz_patrastore_streamed` (13 targets, was 12) writes stores of up to eight rows of random
+bound cells and walks each with both readers: no crash, and no store of junk verifies.
+
+### Binary
+
+542,480 B default, from 994,328 B (above); +26,472 B over 2.11.3's source on the same
+pins, most of it the tests. Capacity: `fn_table 3715 / 131072`, `identifiers 95328 /
+8388608`, `var_table 1492 / 1048576`; `CYRIUS_DCE=0` 1,109,600 B.
+
+### Performance
+
+Four new benches (37, was 33): `chain_append_streaming_100` 221.2 µs and
+`chain_append_a_100` 211.2 µs; `patra_load_verify_50` 178.2 µs and
+`patra_verify_streamed_50` 178.6 µs. A five-round alternating A/B against 2.11.3's source
+on the same pins put every existing bench within −5.2 to +4.9% (untouched benches move as
+much). The verify paths read 4 to 5% faster without `entry_verify`'s allocation:
+`chain_verify_100` −4.1%, `streamed_verify_100` −5.2%.
+
+### Docs
+
+- The three issue files are marked resolved, each with what was done.
+- `docs/guides/integration.md` covers `chain_append_a` with `chain_rewind`, and the
+  streamed PatraStore read. Its signing table is re-measured at this pin.
+- SECURITY.md's UUID row and the threat model describe the id as unique, not secret, and
+  record the keygen refusal. The roadmap drops the closed items and records patra's missing
+  cursor.
+- LICENSE now reads "version 3 of the License only", matching the `GPL-3.0-only` that
+  `cyrius.cyml` and the README declare.
+- Counts move to 959 / 971, 37 benches and 13 fuzz targets in README, CONTRIBUTING,
+  CLAUDE.md, `testing`, `tpm-anchors`, `quickstart` and `dependency-watch`; pins to 6.7.24 /
+  3.14.9 / 1.17.3.
+
+### Verification
+
+- **Tests:** default 959 / 0. `-D LIBRO_TPM`: see *Known issue*.
+- **Other harnesses:** fuzz clean (13 targets); `tests/patra_uninit.cyr` exits 0.
+- **Gates:** `ci.yml`'s step scripts, replayed locally, pass: manifest completeness, the
+  three raw-offset gates, raw syscalls, format, lint, build, ELF, tests, uninit repro, fuzz,
+  benchmarks, dist freshness, the dangerous-pattern scan, required docs and version
+  consistency. The TPM step fails as described.
+- **Toolchain scan:** comment- and string-stripped copies of `src/`, `benches/`, `fuzz/`
+  and `tests/` against every compile-clean value change and new refusal in
+  `ecosystem-migration.md` § 6.7.19–6.7.24. No float, `mod`, `use`, `impl`, `for … in`,
+  `#inline`, generic, `asm`, typed enum or regex/Unicode call; all 28 `#derive` lines are
+  `#derive(accessors)`; the one `fncall3` passes pointers. None of the 838 top-level names
+  libro declares is new in 6.7.24's stdlib, and none of the 144 stdlib and dependency
+  functions libro calls was removed or changed arity. The test suite now needs cyrius ≥
+  6.7.21 (`fl_live_count`); the library modules use nothing newer than 6.7.18.
+- **dist:** `dist/libro.cyr` regenerated (8,215 lines, v2.11.4), and a second
+  `cyrius distlib` reproduces it and `dist/libro.deps` (`hashmap`) byte for byte. The new
+  functions are in it; the bundle is compile-verified.
+- **Lock:** reset to the clean default (128 deps, 2 commit-pinned) after the TPM run. A
+  CI-shaped resolve (no full sync) locks 61, 62 with `--features tpm`.
+
 ## [2.11.3] - 2026-10-28
 
 **A JSONL record that does not parse is now an error for libro's verifiers and for

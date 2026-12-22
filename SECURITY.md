@@ -25,11 +25,12 @@ Condensed from the threat model. Full rationale lives there.
 | Merkle tree | Proof forgery; leaf/node confusion; odd-node duplication | SHA-256 binary Merkle tree with RFC 9162 `0x00`/`0x01` domain separation and odd-node promotion (2.8.11); inclusion + consistency verified against root |
 | Signatures | Forgery without key; algorithm downgrade | Ed25519 / ML-DSA-65 / hybrid AND-mode via sigil; verify dispatches on the verifying key's algorithm, not the signature's claim; tree heads sign `tree_head_digest(root, tree_size, timestamp, algorithm)` (2.8.12) |
 | Key material | Memory exposure | `signing_key_zeroize` overwrites bytes + seed; heap-only storage |
-| UUID generation | Entropy | 122 random bits from `getrandom` (stdlib `random_bytes`), RFC 4122 version/variant bits; fail-closed on entropy failure |
+| UUID generation | Collision; a stalled or killed host | An id has to be unique, not secret: it is published in every serialized form, and integrity rests on hash linkage, signatures and anchors. 122 bits from `getrandom` with `GRND_INSECURE`, which never waits for the CRNG; a pre-5.6 kernel gets the blocking draw. With no getrandom at all, SHA-256 of a counter, the pid and two clocks, never an exit (2.11.4). RFC 4122 version/variant bits |
+| Key and nonce entropy | A predictable key or nonce from a failed draw | The keygens and `ts_request_generate_nonce` draw with blocking `getrandom` and return 0 when it fails; through 2.11.3 they used a seed of stack leftovers (2.11.4) |
 | DER encoding (RFC 3161) | Malformed input; unverified token | Bounds-checked TLV parsing with tag checks (2.8.11). The token is **not** verified: no TSA CMS-signature check, no TSTInfo `messageImprint` / nonce binding (roadmap 2.12.0, 2.x.x) |
 | FileStore | Concurrent write corruption | Advisory `flock` on append/load |
 | FileStore streaming verify | DoS via malformed input; a broken last record hiding an edit | Bounded 64KB buffer; unterminated-tail hang fixed in 2.0.3 (Finding 4); a record that does not parse is a `LIBRO_ERR_JSON` error, not a skipped line, in `filestore_verify_streamed`, `filestore_load_and_verify` and `chain_import` (2.11.3) |
-| `chain_import` / PatraStore | Parser crash on malformed input | Fuzz-covered (12 targets); parse-failure returns gracefully |
+| `chain_import` / PatraStore | Parser crash on malformed input | Fuzz-covered (13 targets, including the PatraStore streamed read over random cells, 2.11.4); parse-failure returns gracefully |
 | Streaming pub/sub | Subscriber backlog | In-process vec queue; consumers drain via `stream_recv` |
 | Kernel audit | Privilege escalation | Read-only access to `/proc/agnos/audit`; kernel is trusted |
 

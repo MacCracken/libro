@@ -67,12 +67,40 @@ var _b_sk_hy = 0;
 var _b_vk_hy = 0;
 var _b_sig_hy = 0;
 var _b_pq_entry = 0;
+var _b_src = 0;
+var _b_act = 0;
 
 fn bench_chain_append(ignored) {
     var c = chain_new();
     var i = 0;
     while (i < 100) {
         chain_append(c, SEV_INFO, str_from("bench-src"), str_from("bench-act"), _b_det);
+        i += 1;
+    }
+    return 0;
+}
+
+# 2.11.4: a streaming chain, as a write-through consumer runs it, two ways. The
+# ordinary append builds each entry on the global heap; `chain_append_a` builds
+# it in an arena the caller resets after each append, as a request handler does.
+var _b_arena = 0;
+
+fn bench_chain_append_streaming(ignored) {
+    var c = chain_new_streaming();
+    var i = 0;
+    while (i < 100) {
+        chain_append(c, SEV_INFO, _b_src, _b_act, _b_det);
+        i += 1;
+    }
+    return 0;
+}
+
+fn bench_chain_append_a(ignored) {
+    var c = chain_new_streaming();
+    var i = 0;
+    while (i < 100) {
+        chain_append_a(_b_arena, c, SEV_INFO, _b_src, _b_act, _b_det);
+        reset_via(_b_arena);
         i += 1;
     }
     return 0;
@@ -215,6 +243,9 @@ fn main() {
     println("=== libro benchmarks — core ===");
 
     _b_det = str_from("{}");
+    _b_src = str_from("bench-src");
+    _b_act = str_from("bench-act");
+    _b_arena = arena_allocator(4096);
     _b_chain = chain_new();
     var i = 0;
     while (i < 100) {
@@ -274,6 +305,14 @@ fn main() {
     var b3 = bench_new("chain_append_100");
     bench_run(b3, &bench_chain_append, 10);
     vec_push(benches, b3);
+
+    var b3s = bench_new("chain_append_streaming_100");
+    bench_run(b3s, &bench_chain_append_streaming, 10);
+    vec_push(benches, b3s);
+
+    var b3a = bench_new("chain_append_a_100");
+    bench_run(b3a, &bench_chain_append_a, 10);
+    vec_push(benches, b3a);
 
     var b3b = bench_new("chain_append_batch_100");
     bench_run(b3b, &bench_chain_append_batch, 10);

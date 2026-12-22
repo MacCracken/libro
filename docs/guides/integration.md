@@ -188,10 +188,11 @@ var e = entry_new_validated(SEV_INFO, source, action, details, prev);
 if (libro_is_error(e) == 1) { /* field too long — error_code(e) says which */ }
 ```
 
-⚠ **Count-returning APIs are different.** `filestore_verify_streamed` and
-`memstore_verify_streamed` return the NUMBER of entries verified on success —
-and `0` is a legitimate success for an empty log. Use `libro_is_error(r) == 0`,
-never `libro_is_ok(r)`:
+⚠ **Count-returning APIs are different.** `filestore_verify_streamed`,
+`memstore_verify_streamed`, `patrastore_verify_streamed` and `patrastore_each`
+return the NUMBER of entries verified or visited on success — and `0` is a
+legitimate success for an empty log. Use `libro_is_error(r) == 0`, never
+`libro_is_ok(r)`:
 
 ```cyrius
 var n = filestore_verify_streamed(fs, 8);
@@ -255,25 +256,26 @@ The `signing_key` and `verifying_key` struct *layouts* don't
 change — those fields are pointers, and the buffers behind them
 just allocate to the right size for the chosen algorithm.
 
-### Performance (sigil 3.13.15 / cyrius 6.7.18, AMD Ryzen 7 5800H)
+### Performance (sigil 3.14.9 / cyrius 6.7.24, AMD Ryzen 7 5800H)
 
 | Op | Ed25519 | ML-DSA-65 | Notes |
 |----|--------:|----------:|-------|
-| `sign_entry`         | 1.8 ms | 5.7 ms | ~3× Ed25519 sign for the bench's (key, message) pair; ML-DSA cost varies per pair (below) |
-| `verify_entry_signature` | 5.5 ms | 2.2 ms | ML-DSA verify is ~2.5× faster than Ed25519 verify in this build |
+| `sign_entry`         | 0.53 ms | 3.0 ms | ~6× Ed25519 sign for the bench's (key, message) pair; ML-DSA cost varies per pair (below) |
+| `verify_entry_signature` | 0.87 ms | 0.99 ms | about even in this build |
 
 (For reference, hybrid Ed25519+ML-DSA-65 on the same host: `sign_entry`
-7.5 ms, `verify_entry_signature` 7.5 ms — both keys exercised.)
+3.5 ms, `verify_entry_signature` 1.9 ms — both keys exercised.)
 
 **ML-DSA-65 sign cost depends on the (key, message) pair.** sigil signs
 deterministically (FIPS 204), and the rejection loop runs a number of
 attempts set by the pair alone: over 200 random pairs it took 1 to 25
-attempts (mean 4.83), about 0.7 ms each. The `mldsa65_sign_entry` and
+attempts (mean 4.83). The `mldsa65_sign_entry` and
 `hybrid_sign_entry` benches sign one pinned pair that takes 5 attempts,
-so a given entry can sign well under or well over the 5.7 ms shown.
+so a given entry can sign well under or well over the 3.0 ms shown.
 
-Figures are `libro_core` bench averages measured 2026-10-28 at 2.11.2
-on an AMD Ryzen 7 5800H (powersave governor), one run each; re-measure
+Figures are the best of five `libro_core` bench rounds measured 2026-12-21
+at 2.11.4 on an AMD Ryzen 7 5800H (powersave governor). The 2.11.2 figures
+(cyrius 6.7.18, sigil 3.13.15) were two to six times higher; re-measure
 with `CYRIUS_DCE=1 cyrius build benches/libro_core.bcyr build/libro_bench_core`
 rather than trusting them across a dep bump.
 
@@ -526,6 +528,58 @@ one thread and run on another crashes the process — which is what
 the cached SELECT / COUNT of 2.4.0–2.8.8 did when a consumer read the
 store from a worker thread (fixed in 2.8.9). The parse cost is small
 next to the full-table read behind both. No API change either way.
+
+## A request arena: `chain_append_a`, `chain_rewind` and the streamed read (2.11.4)
+
+A server that gives each request an arena can keep audit appends out of the
+global heap, which never frees. On a **streaming** chain, `chain_append_a`
+builds the entry, its timestamp, its hash and a copy of its prev hash in one
+block from the arena, and the chain keeps its own copy of the head:
+
+```cyrius
+# At open: a streaming chain, its head seeded from the stored trail.
+var chain = chain_new_streaming();
+
+# Per request, under the caller's own lock (libro takes none):
+var e = chain_append_a(req_arena, chain, SEV_INFO, source, action, details);
+if (e == 0) { /* the arena refused the block; the chain is unchanged */ }
+var rc = patrastore_append(store, e);       # allocates nothing
+if (rc != PATRA_OK) {
+    # The store did not take e: put the head back on its predecessor, so
+    # the next entry links to the last stored one. Not
+    # chain_set_prev_hash(chain, entry_prev_hash(e)): that Str is in the
+    # arena, and the chain would link to it after the reset.
+    chain_rewind(chain, e);
+}
+# ... copy what must outlive the request, then reset the arena.
+reset_via(req_arena);
+```
+
+`source`, `action` and `details` stay the caller's, as with `chain_append`. On a
+retaining chain `chain_append_a` builds on the global heap, because the chain
+keeps the entry. ⚠ Do not `entry_free` an entry from a streaming
+`chain_append_a`: it is arena memory, not a freelist block. A writer that used
+`chain_append` + `entry_free` drops the free when it moves over.
+
+To verify the store at open without loading it, walk it one entry at a time.
+`patrastore_verify_streamed(s)` checks what `patrastore_load_and_verify` checks
+and fails at the same index; `patrastore_each` hands each entry to a function of
+yours, for a verdict that records every break instead of the first:
+
+```cyrius
+fn on_entry(ctx, e, i) {
+    # e is a scratch entry, valid only during this call: copy what you keep.
+    if (entry_verify(e) == 0) { note_break(i); }
+    return 0;                     # non-zero stops the walk
+}
+var n = patrastore_each(store, &on_entry, my_ctx);
+if (libro_is_error(n) == 1) { /* the store could not be read */ }
+```
+
+Neither keeps anything once it returns. At 100,000 entries a load-and-verify
+keeps 42.9 MB on the global heap; the streamed verify keeps none, in the same
+time. ⚠ Both still hold patra's result set for the length of the walk, 2,560
+bytes a row, because patra has no row cursor.
 
 ## Hardening — Landlock sandbox for PatraStore
 

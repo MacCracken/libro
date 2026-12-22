@@ -3,10 +3,10 @@
 ## Running the Full Suite
 
 ```bash
-# Build and run all tests (848 assertions expected, 0 failures)
+# Build and run all tests (959 assertions expected, 0 failures)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro && ./build/libro
 
-# Fuzz harness (12 targets, no-crash asserts, ~10 s)
+# Fuzz harness (13 targets, no-crash asserts, ~10 s)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
     timeout 30 ./build/fuzz_libro
 
@@ -17,7 +17,7 @@ CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
 # A benign `duplicate fn '_sigil_random_fill'` warning is expected here.
 cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && \
-    ./build/libro_tpm   # 860 assertions: 848 default + 12 TPM-gated
+    ./build/libro_tpm   # 971 assertions: 959 default + 12 TPM-gated
 
 # Restore the thin, tpm-free default afterwards — a bare `cyrius deps` does
 # NOT undo the above (it leaves one extra lock entry: 113 vs the honest 112).
@@ -84,13 +84,13 @@ The group list, in declaration order:
 - Gap coverage (retention / query / CSV / compliance presets / merkle
   16-leaf / stream recv-drain / filestore multi-append)
 
-**Total: 848 assertions default / 860 with `-D LIBRO_TPM`** across
+**Total: 959 assertions default / 971 with `-D LIBRO_TPM`** across
 these groups. Count moves with every sprint; the source of truth is
 the output of `./build/libro`, not this document.
 
 ## Benchmarks
 
-Three bench binaries ship 33 benchmarks total. The original core/io
+Three bench binaries ship 37 benchmarks total. The original core/io
 split landed in 1.2.0 because cc5 5.4.2's 16384 fixup-table cap
 couldn't hold a single combined binary after the 2.0 canonical-JSON
 walker landed. cyrius 6.2.0 made that table grow on demand; the split
@@ -98,14 +98,17 @@ stays. A third binary (`libro_proof.bcyr`) was added for
 proof-path benches. The 2.2 / 2.3 / 2.4 cycle added rows for PQ /
 hybrid signing + PatraStore perf knobs; 2.7.2 added `proof_to_json_25`
 once cyrius 6.1.23 cleared the long-standing bench-context hijack.
+2.11.4 added the streaming-append pair and the PatraStore verify pair.
 
-### libro_core (18 benchmarks)
+### libro_core (20 benchmarks)
 
 | Benchmark | Iterations | Target |
 |-----------|------------|--------|
 | `sha256_64b` | 10000 | raw SHA-256 on 64 bytes |
 | `entry_hash` | 1000 | `entry_compute_hash` full path |
 | `chain_append_100` | 10 | 100 appends |
+| `chain_append_streaming_100` | 10 | 100 appends to a streaming chain, entries on the global heap |
+| `chain_append_a_100` | 10 | the same with `chain_append_a`, the arena reset after each append (2.11.4) |
 | `chain_append_batch_100` | 10 | batch version of above |
 | `chain_verify_100` | 100 | full-chain verify over 100 entries |
 | `merkle_build_100` | 100 | merkle tree build over 100 entries |
@@ -115,7 +118,7 @@ once cyrius 6.1.23 cleared the long-standing bench-context hijack.
 | `sign_entry` | 1000 | Ed25519 sign |
 | `verify_sig` | 1000 | Ed25519 verify |
 | `mldsa65_sign_entry` | 100 | ML-DSA-65 sign (FIPS 204) over a pinned key and entry hash — see below |
-| `mldsa65_verify_sig` | 100 | ML-DSA-65 verify (~2.2 ms — faster than Ed25519 verify; ML-DSA shipped via sigil 3.0) |
+| `mldsa65_verify_sig` | 100 | ML-DSA-65 verify (about 1.0 ms at 2.11.4, near Ed25519 verify; ML-DSA shipped via sigil 3.0) |
 | `hybrid_sign_entry` | 100 | Ed25519 + ML-DSA-65 sign (sum-of-two), same pinned ML-DSA input |
 | `hybrid_verify_sig` | 100 | Ed25519 + ML-DSA-65 verify AND-mode |
 | `query_filter_100` | 1000 | `chain_query` over 100 entries |
@@ -125,7 +128,7 @@ once cyrius 6.1.23 cleared the long-standing bench-context hijack.
 **The ML-DSA and hybrid rows sign one fixed (key, message) pair (2.11.2).**
 sigil's ML-DSA-65 signs deterministically, and its rejection loop runs a
 number of attempts set by the key and message together. Over 200 random
-pairs that was 1 to 25 attempts, about 0.7 ms each. The bench used to
+pairs that was 1 to 25 attempts. The bench used to
 generate a fresh key and sign a freshly timestamped entry on every run, so
 its average moved 2.6–25.5 ms between runs with no code change. It now
 rebuilds the key's ML-DSA material from a fixed seed and signs a fixed
@@ -161,7 +164,7 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 `file_store` include closure) and runs clean (`proof_to_json_25:
 ~218 µs avg`).
 
-### libro_io (12 benchmarks)
+### libro_io (14 benchmarks)
 
 | Benchmark | Iterations | Target |
 |-----------|------------|--------|
@@ -177,6 +180,8 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 | `patra_append_50_batch` | 5 | PatraStore append with SYNC_BATCH (group commit; real-disk ~64× faster than FULL per patra 1.8.0) |
 | `patra_load_all_50` | 50 | PatraStore load_all via prepared SELECT |
 | `patra_by_source_50` | 50 | PatraStore by_source via opt-in STR src_idx |
+| `patra_load_verify_50` | 50 | `patrastore_load_and_verify`: copy every row, then verify |
+| `patra_verify_streamed_50` | 50 | `patrastore_verify_streamed`: one scratch entry at a time (2.11.4) |
 
 ### Bench history
 
@@ -189,7 +194,7 @@ across PRs/releases without any local-machine dependency.
 
 ## Fuzz Harness
 
-Single binary (`fuzz/fuzz_libro.fcyr`), 12 targets. All targets assert
+Single binary (`fuzz/fuzz_libro.fcyr`), 13 targets. All targets assert
 no-crash on random input; a target that returns normally is a pass.
 
 | Target | Input shape | Target surface |
@@ -206,6 +211,7 @@ no-crash on random input; a target that returns normally is a pass.
 | `fuzz_filestore_verify_streamed` | random JSONL bytes via tempfile | 64KB-streaming verify |
 | `fuzz_canonical_json_hash` | random `details` payloads | 2.0 nested byte-walker in `entry_compute_hash` |
 | `fuzz_proof_from_json` | random bytes | 2.0.6 proof-JSON byte-walker in `proof_from_json` |
+| `fuzz_patrastore_streamed` | stores of 1–8 rows of random bound cells | `patrastore_verify_streamed` + `patrastore_each` (2.11.4); junk must never verify |
 
 Three fuzz targets were added in 2.0.3, one more in 2.0.6. `fuzz_filestore_verify_streamed`
 caught a HIGH-severity infinite-loop bug on its first run
@@ -297,7 +303,7 @@ They exist to prevent regression of classes already caught in audits:
 | Manifest completeness | 2.0.1 (refined 2.5.0) | `[lib] modules` drifting from `src/main.cyr` includes; 2.5.0 skip `#ifdef`-gated includes for opt-in modules |
 | Specific-struct raw-offset guard | 2.0.1 + 2.0.2 | `load64(c+N)`, `load64(ip+N)`, etc. outside defining file |
 | Per-file allowlist | 2.0.4 (extended 2.5.0) | new raw-offset param names appearing in unregistered files; 2.5.0 registers `ta` for `src/tpm_anchor.cyr` |
-| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (848 → 860 assertions) |
+| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (959 → 971 assertions) |
 | No raw syscalls | 2.10.3 | any `syscall(` outside a comment in `src/`, `benches/`, `fuzz/`, `tests/` — call the stdlib wrapper (`sys_*`, `xlseek`, `random_bytes`, `eprint`, `clock_epoch_secs`) |
 | Dist freshness | 1.1.1 (sidecar 2.10.7) | `dist/libro.cyr` or its `dist/libro.deps` sidecar missing or stale vs `src/`; `cyrius distlib` must also exit 0 |
 | Uninitialized-patra repro | 2.10.8 | `tests/patra_uninit.cyr` — a process that never calls `patra_init()`; `patrastore_open` must return 0, not SIGSEGV (the suite's own `main` runs `patra_init` first, so it cannot cover this) |

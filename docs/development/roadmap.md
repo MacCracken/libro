@@ -4,7 +4,7 @@ Forward work only. Release detail lives in
 [CHANGELOG.md](../../CHANGELOG.md); doc currency lives in
 [`doc-health.md`](../doc-health.md).
 
-**Current release: 2.11.3** (cyrius 6.7.18, sigil 3.13.15, patra 1.16.6).
+**Current release: 2.11.4** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
 
 Every open item has a target version:
 
@@ -21,6 +21,12 @@ since 2.8.0, the guides and `dependency-watch.md`, and each was re-checked again
 ## 2.11.x — Dependency tracking
 
 Patch releases as upstream lands.
+
+- [ ] **The `-D LIBRO_TPM` build at sigil 3.14.9.** sigil 3.14.9 inlines its new `log.cyr`
+  into every bundle without a guard, so `sigil-mldsa` and `sigil-tpm` declare
+  `const _SIGIL_LOG_MAX` twice in one compilation unit and cyrius refuses it (2.11.4
+  CHANGELOG, *Known issue*). **Unblocker: sigil**, a guard around `log.cyr` in its bundles.
+  kybernet combines the same two bundles.
 
 - [ ] **`_patrastore_ensure_table`'s existence probe after patra 1.16.1.** patra 1.16.1
   checks the table name before the 63-table cap, so a full database that holds
@@ -73,9 +79,12 @@ Patch releases as upstream lands.
   `memstore_load_page` and `chain_page` page in memory only. agnostic needs the newest
   entries of the trail, paged. It works around the gap by keeping its newest 1024 entries
   in fixed slots (agnostic ADR 0011), so its audit view cannot reach older ones.
-  `patrastore_load_page_a(a, s, offset, limit)` would let that copy go: `LIMIT`/`OFFSET`,
-  or by index, into the caller's arena. patra 1.16.0 changed `LIMIT 0` to return no rows,
-  so the zero-limit case needs a test.
+  `patrastore_load_page_a(a, s, offset, limit)` would let that copy go, into the caller's
+  arena. ⚠ patra has no `OFFSET` (checked at 1.17.3: `SELECT … LIMIT n` stops after n rows
+  and cannot skip), and `audit_entries` has no ordered key to page on, so this needs a
+  patra cursor (2.x.x below) or a schema change. 2.11.4's `patrastore_each` already walks
+  without copying, which covers verifying at open. patra 1.16.0 changed `LIMIT 0` to return
+  no rows, so the zero-limit case needs a test.
 
 ## 2.14.0 — Query
 
@@ -136,19 +145,16 @@ first. Through 2.8.12 every preimage change broke every existing chain at once (
 
 ## 2.x.x — Blocked upstream
 
-- [ ] **bayan's Unicode tables in every binary.** About 307 KB of the default binary's
-  988,864 B is `lib/unicode/` data that libro never reads (2.11.1 *Binary*). libro's
-  modules call no bayan function; the bayan monolith arrives through sigil-mldsa's
-  `# Requires`, and since bayan 1.9.0 its own `# Requires` pulls the seven `lib/unicode/`
-  files, whose tables are top-level string `var`s that DCE keeps. A libro manifest edit
-  cannot remove them. **Unblocker: sigil or cyrius.** sigil-mldsa calls bayan's legacy
-  `u256_*` compat names, which only the monolith defines, so requiring `bayan-bigint`
-  instead means calling `bayan_u256_*`. The other route is DCE dropping global
-  initializers that no live code reads.
+- [ ] **A bounded walk of the patra store.** `patrastore_each` and
+  `patrastore_verify_streamed` (2.11.4) keep nothing, but `SELECT *` still holds patra's
+  whole result set, 2,560 B a row, for the length of the walk: 253 MB peak at 100,000
+  entries. **Unblocker: patra**, a row cursor (or `OFFSET` with an ordered key). The
+  ranged read above needs the same.
 - [ ] **RFC 3161 TSA signature verification**: the CMS/PKCS#7 half of the 2.8.11 audit
-  finding. **Unblocker: sigil.** sigil has the pieces but no public, general
-  SignedData-verify API: `_ac_find_signer_cert` and `_ac_verify_sig` are private to
-  Authenticode, and `x509_parse` / `x509_verify_chain` are public. The TSTInfo binding
+  finding. **Unblocker: sigil, landed in 3.14.3**, which ships a public `cms_verify` and
+  names libro as its consumer: beside `dist/sigil-mldsa.cyr`, the source modules `sha384`,
+  `bignum`, `ecdsa_p384`, `ec_ct`, `ecdsa_p256`, `x509`, `rsa` and `cms`, about 200 KB.
+  Not yet placed in a minor. The TSTInfo binding
   above (2.12.0) does not depend on it. The x509/RSA path is what made `build/libro`
   ~14 MB at 2.8.0 (quirk #9), so this belongs behind an opt-in feature, like `tpm`.
 - [ ] **FIPS 140-3.** sigil is not a validated module (standards-mapping :164-176,

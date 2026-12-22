@@ -12,7 +12,9 @@ libro (Cyrius library, single-file compilation)
 ├── query          — QueryFilter: composable multi-field filtering (ANDed)
 ├── retention      — RetentionPolicy: count / duration / absolute; compliance presets
 ├── chain          — AuditChain: append, batch append, rotate, auto-rotate, verify,
-│                    query, pagination
+│                    query, pagination; streaming chains append on the global heap,
+│                    into a reused scratch (nokeep) or into a caller's allocator
+│                    (chain_append_a, 2.11.4), and chain_rewind undoes an append
 ├── store          — MemoryStore: in-memory backend with streaming verification
 ├── export         — JSON Lines and CSV export with field escaping
 ├── review         — ChainReview: structured summary with integrity status
@@ -27,7 +29,8 @@ libro (Cyrius library, single-file compilation)
 ├── file_store     — Append-only JSON Lines backend with flock, streaming verify
 ├── chain_io       — chain_export / chain_import portable JSONL round-trip
 ├── patra_store    — SQL-backed backend via patra; prepared statements,
-│                    sync-mode controls, opt-in STR src_idx, append_batch
+│                    sync-mode controls, opt-in STR src_idx, append_batch,
+│                    a one-entry-at-a-time read (each / verify_streamed, 2.11.4)
 ├── streaming      — MQTT-style pub/sub with `*` and `#` wildcards
 ├── proof_json     — Pretty-printed JSON emitter + lossless round-trip parser
 │                    (object-shape inclusion paths preserve side bit)
@@ -230,11 +233,16 @@ contract:
 - **`patrastore_create_source_index(s)`** — opt-in STR-keyed
   btree index on the `src` column (patra 1.7.0). Trades per-insert
   cost for O(log N) `patrastore_by_source` queries.
+- **`patrastore_each(s, visit, ctx)` / `patrastore_verify_streamed(s)`**
+  (2.11.4) — read every row as one scratch entry over patra's result
+  cells, copying nothing; the load paths copy every field onto the
+  global heap. patra's result set is still held for the walk (no
+  cursor).
 
-`patrastore_load_all` and `patrastore_len` transparently use
-prepared SELECT/COUNT statements parsed once at `patrastore_open`
-and finalized at close — skipping the ~8 µs tokenize+parse step
-per read call.
+`patrastore_append` allocates nothing (2.11.4). Every read parses its
+SQL on the calling thread; the store caches no statement, because a
+statement parsed on one thread and run on another crashes the process
+(2.8.9).
 
 ## TPM-Sealed Anchors (2.5.0+, opt-in)
 

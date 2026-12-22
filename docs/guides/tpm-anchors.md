@@ -83,12 +83,16 @@ CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_t
 
 # Restore the thin, tpm-free default resolution afterwards. A bare
 # `cyrius deps` is not enough: it leaves lib/sigil_tpm_sigil-tpm.cyr
-# in place (cyrius 6.7.18 names it as outside the declared footprint).
+# in place (cyrius 6.7.18+ names it as outside the declared footprint).
 rm -rf lib && cyrius lib sync --full && cyrius deps
 ```
 
-Expect `860 passed, 0 failed` from `./build/libro_tpm` (848 from the
+Expect `971 passed, 0 failed` from `./build/libro_tpm` (959 from the
 default build).
+
+⚠ **At sigil 3.14.9 this build does not compile** (`const '_SIGIL_LOG_MAX'
+is declared twice`): both sigil bundles inline an unguarded `log.cyr`. See
+the 2.11.4 CHANGELOG, *Known issue*.
 
 Runtime requirements for the TPM-opt-in build to actually *seal*:
 
@@ -210,8 +214,8 @@ policy and discarding the old sealed files.
 
 libro's CI runs both builds:
 
-- **Default build**: 848 assertions pass, no TPM surface resolved or linked.
-- **`-D LIBRO_TPM` build**: 860 assertions pass, exercises the API
+- **Default build**: 959 assertions pass, no TPM surface resolved or linked.
+- **`-D LIBRO_TPM` build**: 971 assertions pass, exercises the API
   surface on hosts without tpm2-tools. The hardware-roundtrip test
   is best-effort: it logs a skip if the host can't actually seal,
   otherwise it pins the full success path.

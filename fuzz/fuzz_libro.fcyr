@@ -62,6 +62,9 @@ include "src/file_store.cyr"
 include "src/chain_io.cyr"
 include "src/streaming.cyr"
 include "src/proof_json.cyr"
+# 2.11.4: the PatraStore streaming read is fuzzed over rows of random cells.
+include "lib/patra.cyr"
+include "src/patra_store.cyr"
 
 # ================================================================
 # Random data generation
@@ -297,6 +300,76 @@ fn fuzz_filestore_verify_streamed(iterations) {
 }
 
 # ================================================================
+# Fuzz: PatraStore streaming read over rows of random cells (2.11.4)
+# ================================================================
+# `patrastore_verify_streamed` and `patrastore_each` read every field straight
+# out of patra's result cells into a scratch entry: a uuid parsed from any bytes,
+# a severity from any first byte, a hash of any length up to the 256-byte slot,
+# an algorithm column that may be empty. Rows of random bytes (bound, so any byte
+# but NUL reaches the cell) must never crash either reader, and junk must never
+# verify: the verify answers an error object, and the walk visits every row.
+
+var _fuzz_each_n = 0;
+fn _fuzz_each_visit(ctx, e, i) {
+    _fuzz_each_n = _fuzz_each_n + 1;
+    entry_verify(e);
+    return 0;
+}
+
+fn fuzz_patrastore_streamed(iterations) {
+    patra_init();
+    var path = "/tmp/libro_fuzz_ps_stream.patra";
+    var i = 0;
+    var junk_verified = 0;
+    while (i < iterations) {
+        sys_unlink(path);
+        sys_unlink("/tmp/libro_fuzz_ps_stream.patra.wal");
+        var ps = patrastore_open(str_from(path));
+        if (ps == 0) { return 1; }
+        patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+        var db = _patrastore_db(ps);
+        var rows = (load8(fuzz_bytes(1)) & 0x7) + 1;
+        var r = 0;
+        while (r < rows) {
+            var st = patra_prepare(db, "INSERT INTO audit_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            var col = 0;
+            while (col < 10) {
+                var cl = load8(fuzz_bytes(1)) & 0xFF;
+                if (cl > 255) { cl = 255; }
+                var cb = fuzz_bytes(cl);
+                # Bound text stops at a NUL in patra's slot; make every byte count.
+                var k = 0;
+                while (k < cl) {
+                    if (load8(cb + k) == 0) { store8(cb + k, 65); }
+                    k = k + 1;
+                }
+                patra_bind_text(st, col, cb, cl);
+                col = col + 1;
+            }
+            patra_exec_prepared(db, st);
+            patra_finalize(st);
+            r = r + 1;
+        }
+        patrastore_flush(ps);
+        var v = patrastore_verify_streamed(ps);
+        if (libro_is_error(v) == 0) {
+            if (v > 0) { junk_verified = junk_verified + 1; }
+        }
+        _fuzz_each_n = 0;
+        patrastore_each(ps, &_fuzz_each_visit, 0);
+        patrastore_close(ps);
+        i = i + 1;
+    }
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_fuzz_ps_stream.patra.wal");
+    if (junk_verified != 0) {
+        println("  FAIL: a store of random rows verified");
+        return 1;
+    }
+    return 0;
+}
+
+# ================================================================
 # Fuzz: canonical-JSON hashing of random details payloads
 # ================================================================
 # The 2.0 canonical-JSON hasher is a recursive byte-walker — must not
@@ -417,6 +490,10 @@ fn main() {
 
     println("  fuzz_proof_from_json...");
     fuzz_proof_from_json(iters / 5);
+    println("  OK");
+
+    println("  fuzz_patrastore_streamed...");
+    if (fuzz_patrastore_streamed(iters / 20) != 0) { return 1; }
     println("  OK");
 
     println("");

@@ -9,17 +9,17 @@ and what to watch when upgrading.
 
 | Dep | Pin field | Current | Resolved by | Purpose |
 |-----|-----------|---------|-------------|---------|
-| Cyrius toolchain | `cyrius.cyml` `cyrius = "…"` | **6.7.18** | `~/.cyrius/bin/cyriusly install …` (canonical `scripts/install.sh`) | Compiler + bundled stdlib |
-| sigil            | `cyrius.cyml` `[deps.sigil] tag = "…"`     | **3.13.15** | `cyrius deps` → `lib/sigil-mldsa.cyr` + `lib/sigil_{sha_ni,sha256,hex}.cyr` | SHA-256, Ed25519, ML-DSA-65, hybrid verify, hex. **Thin sub-surface, not the monolithic `dist/sigil.cyr`** (see below) |
-| sigil (tpm)      | `cyrius.cyml` `[deps.sigil_tpm] tag = "…"` | **3.13.15** | `cyrius deps --features tpm` → `lib/sigil_tpm_sigil-tpm.cyr` | TPM 2.0 primitives (`tpm_seal` / `tpm_unseal` / `tpm_detect`). **Optional** — activated only by the `tpm` feature for the `-D LIBRO_TPM` build |
-| patra            | `cyrius.cyml` `[deps.patra] tag = "…"`     | **1.16.6** | `cyrius deps` → `lib/patra.cyr` | SQL storage + prepared statements + group commit + STR btree indexes |
+| Cyrius toolchain | `cyrius.cyml` `cyrius = "…"` | **6.7.24** | `~/.cyrius/bin/cyriusly install …` (canonical `scripts/install.sh`) | Compiler + bundled stdlib |
+| sigil            | `cyrius.cyml` `[deps.sigil] tag = "…"`     | **3.14.9** | `cyrius deps` → `lib/sigil-mldsa.cyr` + `lib/sigil_{sha_ni,sha256,hex}.cyr` | SHA-256, Ed25519, ML-DSA-65, hybrid verify, hex. **Thin sub-surface, not the monolithic `dist/sigil.cyr`** (see below) |
+| sigil (tpm)      | `cyrius.cyml` `[deps.sigil_tpm] tag = "…"` | **3.14.9** | `cyrius deps --features tpm` → `lib/sigil_tpm_sigil-tpm.cyr` | TPM 2.0 primitives (`tpm_seal` / `tpm_unseal` / `tpm_detect`). **Optional** — activated only by the `tpm` feature for the `-D LIBRO_TPM` build |
+| patra            | `cyrius.cyml` `[deps.patra] tag = "…"`     | **1.17.3** | `cyrius deps` → `lib/patra.cyr` | SQL storage + prepared statements + group commit + STR btree indexes |
 
 Zero third-party crates. No transitive graph to audit.
 
 **Two structural changes since the 2.7.x line (2.7.5 and 2.8.0):**
 
 1. **`agnosys` is gone.** libro's only agnosys surface was the TPM primitives used by `src/tpm_anchor.cyr`. The agnosys → agnodrm decomposition (2026-06-19) moved the trust stack into sigil, which promoted TPM to first-class at 3.9.0 — so 2.7.5 removed the separate `[deps.agnosys]` entry and TPM now resolves from the sigil pin. `src/tpm_anchor.cyr` is unchanged: same symbol names, different source.
-2. **The sigil surface is thin, and that is load-bearing.** `cyrius build` auto-includes every *active* `[deps.*]` module, so a fat dep dist lands in every binary whether or not `src/*.cyr` includes it. The monolithic `dist/sigil.cyr` inlines an x509/RSA/authenticode fold carrying ~13 MB of static `.bss` libro never calls — it put `build/libro` at ~14 MB. `[deps.sigil]` therefore pulls only `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`, and TPM sits behind the optional `tpm` feature so default builds never link it. The default binary is **994,328 B** at 2.11.3 (1,013,312 B with `tpm`); most of its growth since 2.11.0 is bayan's Unicode tables, not sigil (see below). Do not "simplify" this back to the monolith. See CLAUDE.md quirk #9 — including the trap that any isolation test must be built **outside** the project dir, or the manifest auto-include silently pulls the full surface into your control build too.
+2. **The sigil surface is thin, and that is load-bearing.** `cyrius build` auto-includes every *active* `[deps.*]` module, so a fat dep dist lands in every binary whether or not `src/*.cyr` includes it. The monolithic `dist/sigil.cyr` inlines an x509/RSA/authenticode fold carrying ~13 MB of static `.bss` libro never calls — it put `build/libro` at ~14 MB. `[deps.sigil]` therefore pulls only `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`, and TPM sits behind the optional `tpm` feature so default builds never link it. The default binary is **542,480 B** at 2.11.4 (994,328 B at 2.11.3; the drop is cyrius 6.7.21's DCE dropping dead globals, see below). Do not "simplify" this back to the monolith. See CLAUDE.md quirk #9 — including the trap that any isolation test must be built **outside** the project dir, or the manifest auto-include silently pulls the full surface into your control build too.
 
 ## Upstream items libro is waiting on
 
@@ -55,26 +55,25 @@ sites should revert to `str_from("")`.
 / `alg` parameters as `: Str` would have caught Finding 9 at the call site. The
 argument-passing direction of this check does not exist today.
 
-### bayan's Unicode tables ride into every build
+### sigil 3.14.9's bundles do not combine (the `-D LIBRO_TPM` build)
 
-libro's library modules call no bayan function: the canonical-JSON hasher has
-its own decoder (`json_str_decode`, `src/entry.cyr`), and only
-`fuzz/fuzz_libro.fcyr` calls `json_parse`. bayan reaches every build anyway,
-through sigil-mldsa's `# Requires` block, which uses bayan's legacy `u256_*`
-compat names that only the full bayan bundle (`lib/bayan.cyr`) defines.
+sigil 3.14.9 inlines its new `src/log.cyr` into each bundle with no include
+guard. libro's TPM build compiles `dist/sigil-mldsa.cyr` and
+`dist/sigil-tpm.cyr` together, and the second `const _SIGIL_LOG_MAX = 220;` is
+an error in cyrius (`const '_SIGIL_LOG_MAX' is declared twice`); the duplicate
+functions only warn. The default build is unaffected. Through 3.13.15 the two
+bundles shared only `random.cyr`, whose duplicate `_sigil_random_fill` warns.
+sigil's 3.14.3 notes say two of its bundles do not combine.
 
-Since cyrius 6.7.13 (bayan 1.9.0) the full bayan bundle's own `# Requires`
-pulls all seven `lib/unicode/` files for its markdown parser. Their tables
-(about 307 KB) are top-level string `var`s, and DCE removes unreachable
-functions, not global initializers, so they stay whether or not anything reads
-them. They are most of why the default binary went 679,496 B (2.11.0) →
-988,864 B (2.11.1): +283,624 B came from the 6.7.18 stdlib as data, not code,
-and +25,048 B from patra 1.16.1–1.16.6's code. The per-pin split is in the
-2.11.1 CHANGELOG entry.
+**What would fix it upstream:** a guard around `log.cyr` in sigil's bundles
+(the marker pattern `sha_ni.cyr` and `mul64.cyr` use, applied to the body).
 
-**What would fix it upstream:** sigil-mldsa requiring `bayan-bigint` (it would
-then call the `bayan_u256_*` names), or DCE dropping global initializers that
-no live code reads. A libro manifest edit cannot.
+*Resolved, for history: bayan's Unicode tables.* Through 2.11.3 about 307 KB of
+`lib/unicode/` tables rode into every build through sigil-mldsa's `# Requires`
+(bayan 1.9.0+ requires them for its markdown parser), because DCE kept
+top-level initializers. cyrius 6.7.21 (DC-7) drops globals and literals only
+dead code names, and sigil 3.14.0 stopped `sigil-mldsa` requiring bayan. The
+default binary went 994,328 B (2.11.3) → 516,008 B for the same source.
 
 ## Cyrius stdlib modules used
 
@@ -88,7 +87,7 @@ the manifest stays load-bearing.
 | `alloc`       | Bump allocator for long-lived buffers |
 | `assert`      | Test assertions |
 | `atomic`      | Atomic primitives — sigil / patra dep |
-| `bayan`       | Bundled data-format dist (cyrius 6.1.25 carve: json / bigint / base64 / csv / toml / cyml / u128); back-compat shim forwards legacy `json_*`/`bigint_*` names. libro's library modules call none of it (timestamping DER is hand-rolled, canonical JSON has its own decoder); only the fuzz harness calls `json_parse`. Required by sigil-mldsa for the `u256_*` helpers — see "bayan's Unicode tables" above. |
+| `bayan`       | Bundled data-format dist (cyrius 6.1.25 carve: json / bigint / base64 / csv / toml / cyml / u128); back-compat shim forwards legacy `json_*`/`bigint_*` names. libro's library modules call none of it (timestamping DER is hand-rolled, canonical JSON has its own decoder); only the fuzz harness calls `json_parse`. sigil-mldsa required it for the `u256_*` helpers through sigil 3.13.15; 3.14.0 dropped that (see "bayan's Unicode tables" above). |
 | `bench`       | Nanosecond benchmarking harness |
 | `chrono`      | Civil date arithmetic, epoch-to-RFC-3339 conversion |
 | `ct`          | Constant-time helpers (`ct_eq_bytes`, `ct_select`) — sigil dep |
@@ -122,8 +121,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   the canonical installer (`scripts/install.sh` via curl, or
   `cyriusly install <ver>` which calls it) is enough to change the
   toolchain.
-- Every toolchain bump needs a full test + fuzz + bench pass (848
-  default / 860 with `-D LIBRO_TPM`, 12 fuzz targets, 33 benches
+- Every toolchain bump needs a full test + fuzz + bench pass (959
+  default / 971 with `-D LIBRO_TPM`, 13 fuzz targets, 37 benches
   across three binaries) because codegen changes can surface subtle
   behavioral deltas. 2.1.0 jumped 5.4.7 → 5.10.34 in one step —
   pulled `secret var`, `getrandom`, `lib/ct.cyr`, `lib/keccak.cyr`,
@@ -145,8 +144,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
 - **Check capacity headroom, don't assume it.** `CYRIUS_STATS=1
   CYRIUS_DCE=1 cyrius build src/main.cyr <out>` reports `fn_table`,
   `identifiers`, `var_table` and `code_size` against their ceilings. At
-  2.11.3 libro is at `fn_table 3508 / 131072`, `identifiers 95296 /
-  8388608` and `var_table 1503 / 1048576`. This
+  2.11.4 libro is at `fn_table 3715 / 131072`, `identifiers 95328 /
+  8388608` and `var_table 1492 / 1048576`. This
   matters because 6.4.75 fixed a P0 where `fn_table` growth past 8192
   silently corrupted six fn-indexed side tables and the DCE `live[]`
   bitmap cleared only 1/4 its size — libro was never in range, but a
@@ -169,8 +168,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   stdlib` list grew in 2.1.0.
 - Upgrade path: bump the tag in **both** `[deps.sigil]` and
   `[deps.sigil_tpm]` (they must stay in lockstep — same repo, same
-  tag — and equal the sigil version the pinned cyrius folds: 6.7.18
-  folds 3.13.15), run `cyrius deps` to resync the thin folds, rebuild +
+  tag — and equal the sigil version the pinned cyrius folds: 6.7.24
+  folds 3.14.9), run `cyrius deps` to resync the thin folds, rebuild +
   retest + rerun fuzz. The `fuzz_sig_verify` and `fuzz_sha256` targets
   exercise the Ed25519 + SHA-256 surface; ML-DSA / hybrid coverage lives in
   `src/main.cyr` test groups "Signing (ML-DSA-65)" and
@@ -179,8 +178,10 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   LIBRO_TPM`, then restore the default resolution with
   `rm -rf lib && cyrius lib sync --full && cyrius deps`. A bare
   `cyrius deps` does not undo the tpm resolve: it leaves
-  `lib/sigil_tpm_sigil-tpm.cyr` in place (6.7.18 names it as outside
-  the declared footprint).
+  `lib/sigil_tpm_sigil-tpm.cyr` in place (6.7.18+ names it as outside
+  the declared footprint). A tag bump moves no pin while `cyrius.lock`
+  holds the old one ("keeps sigil@3.13.15's pin … fail-closed"): delete
+  the lock and resolve again.
 - **Watch the module list, not just the tag.** The pin names specific
   files (`dist/sigil-mldsa.cyr`, `src/{sha_ni,sha256,hex}.cyr`,
   `dist/sigil-tpm.cyr`). A sigil release that renames or re-folds any
@@ -227,7 +228,7 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   patra's public `patra_initialized()` (libro ≥ 2.11.1), which first
   ships in **patra 1.16.1** — an older patra tag does not build.
 - Upgrade path: bump `[deps.patra] tag` (it equals the patra version
-  the pinned cyrius folds — 6.7.18 folds 1.16.6 — so `lib/patra.cyr`
+  the pinned cyrius folds — 6.7.24 folds 1.17.3 — so `lib/patra.cyr`
   is the fold byte for byte), `cyrius deps`, rebuild + retest.
   PatraStore has two test groups in `src/main.cyr` ("PatraStore"
   + "PatraStore (perf tier — 2.4.0)") covering append / load /

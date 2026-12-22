@@ -255,15 +255,26 @@ fn patrastore_append(s, e) {
     # cc3 could clobber locals across the str_builder_add* call chain
     # below; cc5 5.4.2 preserves them reliably — confirmed by the full
     # test suite passing with this refactor.
-    var id = uuid_format(entry_id(e));
+    #
+    # 2.11.4: nothing here allocates. The id was formatted into a fresh 37-byte
+    # buffer and an absent agent id became `str_from("")`, which together kept
+    # 72 bytes of global heap per row. agnostic builds its entries in a request
+    # arena (`chain_append_a`), and this was the rest of what an audited request
+    # kept.
+    var idbuf[40];
+    var idlen = uuid_format_into(entry_id(e), &idbuf);
     var ts = entry_timestamp(e);
     var sev = severity_as_str(entry_severity(e));
     var src = entry_source(e);
     var act = entry_action(e);
     var det = entry_details(e);
-    var aid_raw = entry_agent_id(e);
-    var aid = aid_raw;
-    if (aid_raw == 0) { aid = str_from(""); }
+    var aid = entry_agent_id(e);
+    var aid_p = "";
+    var aid_n = 0;
+    if (aid != 0) {
+        aid_p = str_data(aid);
+        aid_n = str_len(aid);
+    }
     var ph = entry_prev_hash(e);
     var hash = entry_hash(e);
     var halg = entry_hash_algorithm(e);
@@ -280,13 +291,13 @@ fn patrastore_append(s, e) {
     # rejects rather than truncates, because the entry's hash covers the full
     # values and a shortened row would not match it.
     var over = 0;
-    if (_ps_field_too_long("id", 2, str_len(id)) == 1) { over = 1; }
+    if (_ps_field_too_long("id", 2, idlen) == 1) { over = 1; }
     if (_ps_field_too_long("timestamp", 9, str_len(ts)) == 1) { over = 1; }
     if (_ps_field_too_long("severity", 8, strlen(sev)) == 1) { over = 1; }
     if (_ps_field_too_long("source", 6, str_len(src)) == 1) { over = 1; }
     if (_ps_field_too_long("action", 6, str_len(act)) == 1) { over = 1; }
     if (_ps_field_too_long("details", 7, str_len(det)) == 1) { over = 1; }
-    if (_ps_field_too_long("agent_id", 8, str_len(aid)) == 1) { over = 1; }
+    if (_ps_field_too_long("agent_id", 8, aid_n) == 1) { over = 1; }
     if (_ps_field_too_long("prev_hash", 9, str_len(ph)) == 1) { over = 1; }
     if (_ps_field_too_long("hash", 4, str_len(hash)) == 1) { over = 1; }
     if (_ps_field_too_long("hash_algorithm", 14, str_len(halg)) == 1) { over = 1; }
@@ -300,13 +311,13 @@ fn patrastore_append(s, e) {
         sakshi_error("patrastore: prepare failed", 26);
         return PATRA_ERR_IO;
     }
-    patra_bind_text(st, 0, str_data(id),   str_len(id));
+    patra_bind_text(st, 0, &idbuf,         idlen);
     patra_bind_text(st, 1, str_data(ts),   str_len(ts));
     patra_bind_text(st, 2, sev,            strlen(sev));    # cstr: severity_as_str
     patra_bind_text(st, 3, str_data(src),  str_len(src));
     patra_bind_text(st, 4, str_data(act),  str_len(act));
     patra_bind_text(st, 5, str_data(det),  str_len(det));
-    patra_bind_text(st, 6, str_data(aid),  str_len(aid));
+    patra_bind_text(st, 6, aid_p,          aid_n);
     patra_bind_text(st, 7, str_data(ph),   str_len(ph));
     patra_bind_text(st, 8, str_data(hash), str_len(hash));
     # 2.8.11 — `halg` is a Str (entry.cyr:506 stores str_from(HASH_ALGORITHM)),
@@ -497,6 +508,147 @@ fn patrastore_load_and_verify(s) {
         return err;
     }
     return entries;
+}
+
+# ================================================================
+# Streaming read: one entry at a time (2.11.4)
+# ================================================================
+#
+# ⚠ (issue 2026-11-05, from agnostic) `patrastore_load_all` copies every field of
+# every row onto the global heap, which never frees: 437 bytes a row, measured
+# at 2.11.4. A consumer that verifies its trail at open kept the whole trail
+# resident for the life of the process. agnostic measured 59 MB at 100,000
+# entries and 590 MB at a million.
+#
+# `patrastore_each` reads the same rows and hands each to the caller as ONE
+# scratch entry, whose fields are Str boxes over patra's own result cells.
+# Nothing is copied, and nothing is left once the walk ends.
+# `patrastore_verify_streamed` uses the same walk to verify the store as
+# `patrastore_load_and_verify` does, entry by entry.
+#
+# ⚠ What this does NOT bound: patra's result set. patra has no cursor and no
+# OFFSET, so `SELECT *` holds every row, 2,560 bytes each (ten 256-byte STR
+# slots), for the length of the walk, and patra frees it at the end. The load
+# paths hold it too, on top of their copies. A bounded walk needs a row cursor
+# in patra (roadmap, 2.x.x).
+
+# A Str box over the STR cell at (row, col) of `rs`, written into `box`. The
+# length is patra's bounded scan, so a cell with no NUL reads as its 256-byte
+# slot, never past it. An unreadable cell is "".
+fn _ps_cell(rs, row, col, box) {
+    var p = patra_result_get_str(rs, row, col);
+    var n = patra_result_get_str_len(rs, row, col);
+    if (p == 0 || n < 0) { return _str_box_into(box, "", 0); }
+    return _str_box_into(box, p, n);
+}
+
+# Fill scratch entry `e` (88 bytes) from row `row` of `rs`. `boxes` is 160
+# bytes for the ten Str boxes. Reads each field the way
+# `_patrastore_row_to_entry` does (an empty agent id is none, an empty algorithm
+# is HASH_ALGORITHM), so the two give the same hash, but copies nothing: `e` is
+# valid until `rs` is freed or the next row is read into it.
+fn _ps_row_into(rs, row, e, boxes) {
+    _filestore_parse_uuid(e, _ps_cell(rs, row, 0, boxes));
+    store64(e + 16, _ps_cell(rs, row, 1, boxes + 16));
+    store64(e + 24, _parse_severity(_ps_cell(rs, row, 2, boxes + 32)));
+    store64(e + 32, _ps_cell(rs, row, 3, boxes + 48));
+    store64(e + 40, _ps_cell(rs, row, 4, boxes + 64));
+    store64(e + 48, _ps_cell(rs, row, 5, boxes + 80));
+    var aid = _ps_cell(rs, row, 6, boxes + 96);
+    if (str_len(aid) == 0) { aid = 0; }
+    store64(e + 56, aid);
+    store64(e + 64, _ps_cell(rs, row, 7, boxes + 112));
+    store64(e + 72, _ps_cell(rs, row, 8, boxes + 128));
+    var ha = _ps_cell(rs, row, 9, boxes + 144);
+    if (str_len(ha) == 0) {
+        ha = _str_box_into(boxes + 144, HASH_ALGORITHM, strlen(HASH_ALGORITHM));
+    }
+    store64(e + 80, ha);
+    return e;
+}
+
+# Call `visit(ctx, e, index)` for every stored entry, in the order
+# `patrastore_load_all` returns them, with `index` from 0. `visit` is a function
+# pointer (`&my_fn`); it returns 0 to go on, anything else to stop.
+#
+# ⚠ `e` is a scratch entry, valid ONLY during its call: the next row is read
+# into the same memory, and its fields point into patra's result set, which is
+# freed when the walk ends. Copy what must outlive the call (a hash, a field);
+# do not keep `e`, `entry_free` it, or store it in a vec.
+#
+# Returns the number of entries visited (the one that stopped the walk
+# included), or a LIBRO_ERR_STORE error object when the store cannot be read.
+# Check with `libro_is_error`, which is safe on a count.
+fn patrastore_each(s, visit, ctx) {
+    if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
+    # Parsed on the calling thread, as every read is (see _patrastore_prepare_stmts).
+    var rs = patra_query(load64(s), _ps_select_sql);
+    if (rs == 0) {
+        sakshi_error("patrastore: select failed", 25);
+        return error_new(LIBRO_ERR_STORE, "patrastore: query failed");
+    }
+    var blk[248];
+    var n = patra_result_count(rs);
+    var i = 0;
+    var go = 1;
+    while (i < n && go == 1) {
+        _ps_row_into(rs, i, &blk, &blk + 88);
+        if (fncall3(visit, ctx, &blk, i) != 0) { go = 0; }
+        i += 1;
+    }
+    patra_result_free(rs);
+    return i;
+}
+
+# Verify the store one entry at a time: what `patrastore_load_and_verify`
+# checks, in the same order, holding one scratch entry and the previous hash
+# instead of the whole trail. The first entry must be the genesis (an empty prev
+# hash); each must hash to its stored hash and link to the one before.
+#
+# Returns the number of entries verified, or an error object: LIBRO_ERR_STORE
+# when the store cannot be read, LIBRO_ERR_INTEGRITY at the first entry that
+# fails, `error_index` naming it. The error's hashes are copies, so it outlives
+# the walk. Stops at the first failure, as `verify_chain` does; a consumer that
+# wants every break walks with `patrastore_each`.
+fn patrastore_verify_streamed(s) {
+    sakshi_info("patrastore: verify streamed", 27);
+    if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
+    var rs = patra_query(load64(s), _ps_select_sql);
+    if (rs == 0) {
+        sakshi_error("patrastore: select failed", 25);
+        return error_new(LIBRO_ERR_STORE, "patrastore: query failed");
+    }
+    var blk[248];
+    var prevbuf[272];                # 256 bytes of hash, then its Str box
+    var prev = _str_box_into(&prevbuf + 256, &prevbuf, 0);
+    var n = patra_result_count(rs);
+    var err = 0;
+    var i = 0;
+    while (i < n && err == 0) {
+        var e = _ps_row_into(rs, i, &blk, &blk + 88);
+        var this_prev = entry_prev_hash(e);
+        if (entry_verify(e) == 0) {
+            sakshi_error("verify: hash mismatch", 21);
+            err = error_integrity(i, str_clone(entry_hash(e)), entry_compute_hash(e));
+        } elif (constant_time_eq_str(this_prev, prev) == 0) {
+            if (i == 0) {
+                sakshi_error("verify: genesis linkage broken", 30);
+            } else {
+                sakshi_error("verify: linkage broken", 22);
+            }
+            err = error_integrity(i, str_clone(prev), str_clone(this_prev));
+        } else {
+            # The next entry links to this one. A hash cell is at most 256
+            # bytes (patra's slot), and prevbuf holds that.
+            var h = entry_hash(e);
+            memcpy(&prevbuf, str_data(h), str_len(h));
+            prev = _str_box_into(&prevbuf + 256, &prevbuf, str_len(h));
+            i += 1;
+        }
+    }
+    patra_result_free(rs);
+    if (err != 0) { return err; }
+    return i;
 }
 
 # ================================================================

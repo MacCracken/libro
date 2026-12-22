@@ -28,11 +28,14 @@ fn archive_new(entries, head_hash) {
 #derive(accessors)
 struct chain { entries; prev_hash; max_capacity; overflow; streaming; }
 
+# Past the five derived fields, three slots the streaming paths own, each 0
+# until first used:
+#   +40  the scratch entry `chain_append_nokeep` reuses (2.9.0)
+#   +48  its hash scratch, `_chain_hash_scratch` (2.10.0)
+#   +56  the head slots `chain_append_a` and `chain_rewind` copy the head
+#        into, `_chain_keep_head` (2.11.4)
 fn chain_new() {
-    # 48, not 40: +40 holds the scratch entry `chain_append_nokeep` reuses on a
-    # streaming chain. 0 until that path is first taken, so a chain nobody
-    # appends to that way costs nothing extra. 2.9.0.
-    var c = fl_alloc(56);
+    var c = fl_alloc(64);
     store64(c, vec_new());
     store64(c + 8, 0);
     store64(c + 16, 0);
@@ -40,6 +43,7 @@ fn chain_new() {
     store64(c + 32, 0);
     store64(c + 40, 0);
     store64(c + 48, 0);
+    store64(c + 56, 0);
     return c;
 }
 
@@ -102,7 +106,43 @@ fn _chain_hash_scratch(c) {
 fn chain_new_streaming() {
     var c = chain_new();
     store64(c + 32, 1);
+    # The head slots are allocated here, when the chain is made, not on the
+    # first `chain_append_a`, which may run inside a caller's allocation scope.
+    store64(c + 56, alloc(176));
     return c;
+}
+
+# ⚠ THE STREAMING HEAD, IN STORAGE THE CHAIN OWNS. 2.11.4.
+#
+# `chain_append_a` builds its entry in the caller's allocator, so the entry's own
+# hash Str dies when the caller resets it. The chain cannot keep a pointer to it
+# the way `_chain_retain` keeps `entry_hash(e)`: the next append would link to
+# freed memory. So the head is copied into one of two slots of
+# {hex[72] | Str box[16]} at +56.
+#
+# The write goes to the slot that does NOT hold the current head. The head being
+# replaced is the prev link this append consumed, or a hash a caller got from
+# `chain_head_hash`; either way it stays readable until the append after this
+# one, the same lifetime `_chain_hash_scratch` gives. A hash longer than a slot
+# holds (only a consumer's own `chain_set_prev_hash` can make one) is cloned to
+# the global heap instead.
+fn _chain_keep_head(c, h) {
+    var n = str_len(h);
+    if (n > 71) {
+        store64(c + 8, str_clone(h));
+        return 0;
+    }
+    var hs = load64(c + 56);
+    if (hs == 0) {
+        hs = alloc(176);
+        store64(c + 56, hs);
+    }
+    var slot = hs;
+    if (load64(c + 8) == hs + 72) { slot = hs + 88; }
+    memcpy(slot, str_data(h), n);
+    store8(slot + n, 0);
+    store64(c + 8, _str_box_into(slot + 72, slot, n));
+    return 0;
 }
 
 # Retain `e` according to the chain's mode: a normal chain keeps the entry, a
@@ -219,6 +259,84 @@ fn chain_append_nokeep(c, severity, source, action, details) {
     return chain_head_hash(c);
 }
 
+# ⚠ AN APPEND WHOSE ENTRY LIVES IN THE CALLER'S ALLOCATOR. 2.11.4 (issue
+# 2026-11-05, from agnostic).
+#
+# On a STREAMING chain the entry is built by `entry_new_in` in one block from
+# Allocator `a`: the struct, its timestamp, its hash, its algorithm name and a
+# copy of its prev hash. The chain copies the new head into storage it owns
+# (`_chain_keep_head`). So once the caller has persisted the entry it can reset
+# `a`, and the chain keeps nothing of it. Nothing comes from the global heap
+# except, for a `details` JSON object with number values or more than
+# CJH_INLINE_KEYS keys, the canonical hasher's working memory (roadmap, 2.13.0).
+#
+# On a RETAINING chain the chain keeps the entry, so it is built on the global
+# heap exactly as `chain_append` builds it and `a` is not used: an entry in memory
+# the caller resets would leave the chain holding freed memory. `a == 0` means
+# the same.
+#
+# Returns the entry, or 0 when `a` refuses the block; then the chain is as it was.
+#
+# ⚠ To undo the append after a failed write, call `chain_rewind(c, e)`, not
+# `chain_set_prev_hash(c, entry_prev_hash(e))`: that pointer is into `a`, and the
+# chain would link the next entry to it after the reset.
+#
+# ⚠ Never `entry_free` an entry from a streaming `chain_append_a`: it is not a
+# freelist block, and `fl_free` would read a header that is not there. Reset `a`
+# instead. A writer moving here from `chain_append` + `entry_free` drops the free.
+fn chain_append_a(a, c, severity, source, action, details) {
+    if (a == 0 || load64(c + 32) != 1) {
+        return chain_append(c, severity, source, action, details);
+    }
+    _chain_auto_rotate(c);
+    var prev = _chain_prev_link(c);
+    var blk = alloc_via(a, entry_in_size(str_len(prev)));
+    if (blk == 0) {
+        sakshi_error("chain: the allocator refused the entry", 38);
+        return 0;
+    }
+    var e = entry_new_in(blk, severity, source, action, details, prev);
+    _chain_keep_head(c, entry_hash(e));
+    sakshi_debug("chain: append", 13);
+    return e;
+}
+
+# Undo the latest append: the store refused `e`, and the next entry must link to
+# `e`'s predecessor, which the store holds, not to `e`. 2.11.4.
+#
+# `e` must be the entry the chain's latest append returned. On a streaming chain
+# that means its hash is the current head; on a retaining chain, that it is the
+# last entry kept, which is then dropped. Anything else changes nothing and
+# returns 0; 1 when the head moved back. On a streaming chain the predecessor's
+# hash is copied into the chain's own head slots, so `e` and the allocator it came
+# from can go. An empty predecessor (`e` was the first entry) leaves the chain with
+# no head, as before that append.
+#
+# Each call moves the head back one entry. After a rewind the head is the
+# predecessor's hash, so calling this again with that predecessor moves it back
+# again: call it only for an entry the store did not take.
+fn chain_rewind(c, e) {
+    if (c == 0 || e == 0) { return 0; }
+    if (load64(c + 32) == 1) {
+        var head = load64(c + 8);
+        if (head == 0) { return 0; }
+        if (str_eq(head, entry_hash(e)) == 0) { return 0; }
+        var ph = entry_prev_hash(e);
+        if (ph == 0 || str_len(ph) == 0) {
+            store64(c + 8, 0);
+            return 1;
+        }
+        _chain_keep_head(c, ph);
+        return 1;
+    }
+    var entries = load64(c);
+    var n = vec_len(entries);
+    if (n == 0) { return 0; }
+    if (vec_get(entries, n - 1) != e) { return 0; }
+    vec_pop(entries);
+    return 1;
+}
+
 fn chain_append_batch(c, severities, sources, actions, details_vec) {
     _chain_auto_rotate(c);
     var n = vec_len(severities);
@@ -322,12 +440,18 @@ fn chain_take_overflow(c) {
 # ================================================================
 
 fn chain_from_entries(entries) {
-    var c = fl_alloc(40);
+    # The same 64 bytes as chain_new. Through 2.11.3 this was 40, so a chain
+    # made here and switched to streaming with chain_set_streaming read its
+    # scratch slots past the end of the block. 2.11.4.
+    var c = fl_alloc(64);
     store64(c, entries);
     store64(c + 8, 0);
     store64(c + 16, 0);
     store64(c + 24, vec_new());
     store64(c + 32, 0);
+    store64(c + 40, 0);
+    store64(c + 48, 0);
+    store64(c + 56, 0);
     return c;
 }
 

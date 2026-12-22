@@ -245,6 +245,189 @@ fn test_uuid_v4() {
     # Variant should be 10xx
     var b8 = load8(buf + 8) & 0xFF;
     assert(((b8 >> 6) & 0x3) == 2, "uuid v4 variant");
+    assert_eq(_uuid_src, 1, "uuid v4: drawn from the OS RNG on a host that has one");
+}
+
+# ⚠ 2.11.4: THE GETRANDOM-FAILURE PATHS, RUN FOR REAL. (issue 2026-11-01)
+#
+# Nothing ran them before: getrandom does not fail on a CI or development host.
+# A forked child installs its own seccomp filter, checks that the denial took,
+# runs the code under test and reports through a pipe. Three filters:
+#   0  every getrandom answers ENOSYS. uuid_v4 still returns a v4 id, from the
+#      fallback, and the process lives; two ids differ; the three keygens and
+#      the timestamp nonce refuse; a chain still appends and verifies.
+#   1  only a flags-0 (blocking) draw answers ENOSYS. uuid_v4 still draws from
+#      the OS RNG, so it never needs the blocking draw; the keygens and the
+#      nonce still refuse, so they never take the non-blocking one.
+#   2  a GRND_INSECURE draw answers EINVAL, as a kernel before 5.6 does.
+#      uuid_v4 gets its id from the blocking draw, not the fallback, and keys
+#      are made as usual.
+# Child exit 97: seccomp() is unavailable here (qemu-user), and the group says
+# SKIP. Exit 99: the denial did not take, so the run would prove nothing.
+
+# One classic-BPF instruction at index `i` of the program at `p`.
+fn _t_bpf(p, i, code, jt, jf, k) {
+    store16(p + i * 8, code);
+    store8(p + i * 8 + 2, jt);
+    store8(p + i * 8 + 3, jf);
+    store32(p + i * 8 + 4, k);
+    return 0;
+}
+
+# Install filter `mode` (above) on this process. Returns 0 or -errno.
+fn _t_deny_getrandom(mode) {
+    var prog[64];
+    var n = 6;
+    _t_bpf(&prog, 0, 0x20, 0, 0, 4);                          # ld [4]: arch
+    if (mode == 0) {
+        _t_bpf(&prog, 1, 0x15, 0, 3, AUDIT_ARCH_NATIVE);      # other arch: allow
+        _t_bpf(&prog, 2, 0x20, 0, 0, 0);                      # ld [0]: nr
+        _t_bpf(&prog, 3, 0x15, 0, 1, SYS_GETRANDOM);          # other call: allow
+        _t_bpf(&prog, 4, 0x06, 0, 0, 0x00050026);             # ERRNO | ENOSYS
+        _t_bpf(&prog, 5, 0x06, 0, 0, 0x7FFF0000);             # ALLOW
+    } else {
+        var want = 0;
+        var deny = 0x00050026;                                 # ERRNO | ENOSYS
+        if (mode == 2) {
+            want = GRND_INSECURE;
+            deny = 0x00050016;                                 # ERRNO | EINVAL
+        }
+        _t_bpf(&prog, 1, 0x15, 0, 5, AUDIT_ARCH_NATIVE);
+        _t_bpf(&prog, 2, 0x20, 0, 0, 0);
+        _t_bpf(&prog, 3, 0x15, 0, 3, SYS_GETRANDOM);
+        _t_bpf(&prog, 4, 0x20, 0, 0, 32);                     # ld [32]: flags
+        _t_bpf(&prog, 5, 0x15, 0, 1, want);                   # other flags: allow
+        _t_bpf(&prog, 6, 0x06, 0, 0, deny);
+        _t_bpf(&prog, 7, 0x06, 0, 0, 0x7FFF0000);
+        n = 8;
+    }
+    var fprog[16];
+    memset(&fprog, 0, 16);
+    store16(&fprog, n);
+    store64(&fprog + 8, &prog);
+    var r = sys_prctl(38, 1, 0, 0, 0);                        # PR_SET_NO_NEW_PRIVS
+    if (r < 0) { return r; }
+    return sys_seccomp(1, 0, &fprog);                         # SECCOMP_SET_MODE_FILTER
+}
+
+# The child: filter, check the filter took, run, report 72 bytes, exit 0.
+# {id1[16] | id2[16] | _uuid_src | refused keygens (bit 0 ed25519, 1 ML-DSA,
+#  2 hybrid) | nonce refused | chain_verify | chain_len}
+fn _t_rng_child(wfd, mode) {
+    var ir = _t_deny_getrandom(mode);
+    if (ir == 0 - 38) { sys_exit(97); }
+    if (ir != 0) { sys_exit(99); }
+    var probe[8];
+    if (mode == 0) {
+        if (sys_getrandom(&probe, 8, GRND_INSECURE) != 0 - 38) { sys_exit(99); }
+        if (sys_getrandom(&probe, 8, 0) != 0 - 38) { sys_exit(99); }
+    }
+    if (mode == 1) {
+        if (sys_getrandom(&probe, 8, 0) != 0 - 38) { sys_exit(99); }
+        if (sys_getrandom(&probe, 8, GRND_INSECURE) != 8) { sys_exit(97); }
+    }
+    if (mode == 2) {
+        if (sys_getrandom(&probe, 8, GRND_INSECURE) != 0 - 22) { sys_exit(99); }
+        if (sys_getrandom(&probe, 8, 0) != 8) { sys_exit(99); }
+    }
+    var out[72];
+    memset(&out, 0, 72);
+    _uuid_src = 0;
+    uuid_v4(&out);
+    store64(&out + 32, _uuid_src);
+    uuid_v4(&out + 16);
+    var keys = 0;
+    if (signing_key_generate() == 0) { keys = keys | 1; }
+    if (signing_key_generate_mldsa() == 0) { keys = keys | 2; }
+    if (signing_key_generate_hybrid() == 0) { keys = keys | 4; }
+    store64(&out + 40, keys);
+    var req = ts_request_new(str_from("00"));
+    if (ts_request_generate_nonce(req) == 0) {
+        if (ts_request_nonce(req) == 0) { store64(&out + 48, 1); }
+    }
+    var ch = chain_new();
+    chain_append(ch, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+    chain_append(ch, SEV_INFO, str_from("s"), str_from("b"), str_from("{}"));
+    store64(&out + 56, chain_verify(ch));
+    store64(&out + 64, chain_len(ch));
+    if (sys_write(wfd, &out, 72) != 72) { sys_exit(99); }
+    sys_exit(0);
+    return 0;
+}
+
+# Fork one child under filter `mode`. Returns its exit code (97 = skip), or a
+# negative number when the parent's own plumbing failed; leaves its report at `res`.
+fn _t_rng_run(mode, res) {
+    memset(res, 0, 72);
+    var pf[8];
+    if (sys_pipe(&pf) != 0) { return 0 - 1; }
+    var pid = sys_fork();
+    if (pid < 0) { return 97; }
+    if (pid == 0) { _t_rng_child(load32(&pf + 4), mode); }
+    sys_close(load32(&pf + 4));
+    var got = 0;
+    var n = 1;
+    while (got < 72 && n > 0) {
+        n = sys_read(load32(&pf), res + got, 72 - got);
+        if (n > 0) { got = got + n; }
+    }
+    sys_close(load32(&pf));
+    var st[8];
+    memset(&st, 0, 8);
+    sys_waitpid(pid, &st, 0);
+    if (WIFEXITED(load32(&st)) != 1) { return 0 - 2; }
+    var ex = WEXITSTATUS(load32(&st));
+    if (ex == 0) {
+        if (got != 72) { return 0 - 3; }
+    }
+    return ex;
+}
+
+# 1 when the 16 bytes at `id` carry the v4 version and RFC 4122 variant bits.
+fn _t_is_v4(id) {
+    if (((load8(id + 6) >> 4) & 0xF) != 4) { return 0; }
+    if (((load8(id + 8) >> 6) & 0x3) != 2) { return 0; }
+    return 1;
+}
+
+fn test_uuid_v4_without_getrandom() {
+    var r0[72];
+    var e0 = _t_rng_run(0, &r0);
+    if (e0 == 97) {
+        eprint("  SKIP: seccomp() is unavailable here; the getrandom-failure group needs a real kernel\n", 87);
+        return 0;
+    }
+    assert_eq(e0, 0, "no getrandom: the child ran with every draw denied (99 = the denial did not take)");
+    assert_eq(load64(&r0 + 32), 2, "no getrandom: uuid_v4 took the fallback instead of exiting");
+    assert_eq(_t_is_v4(&r0), 1, "no getrandom: the fallback id is a v4 UUID");
+    assert_eq(_t_is_v4(&r0 + 16), 1, "no getrandom: the second fallback id is a v4 UUID");
+    assert(memeq(&r0, &r0 + 16, 16) == 0, "no getrandom: two fallback ids differ");
+    assert_eq(load64(&r0 + 40), 7, "no getrandom: ed25519, ML-DSA and hybrid keygen each return 0");
+    assert_eq(load64(&r0 + 48), 1, "no getrandom: the timestamp nonce is refused, and none is set");
+    assert_eq(load64(&r0 + 56), 0, "no getrandom: a chain of fallback ids verifies");
+    assert_eq(load64(&r0 + 64), 2, "no getrandom: both appends landed");
+
+    var r1[72];
+    var e1 = _t_rng_run(1, &r1);
+    if (e1 == 97) {
+        eprint("  SKIP: this kernel has no GRND_INSECURE; the no-blocking-draw rows need 5.6\n", 77);
+    } else {
+        assert_eq(e1, 0, "no blocking draw: the child ran with flags-0 draws denied");
+        assert_eq(load64(&r1 + 32), 1, "no blocking draw: uuid_v4 drew from the OS RNG without waiting");
+        assert_eq(_t_is_v4(&r1), 1, "no blocking draw: the id is a v4 UUID");
+        assert_eq(load64(&r1 + 40), 7, "no blocking draw: no keygen takes the non-blocking draw");
+        assert_eq(load64(&r1 + 48), 1, "no blocking draw: nor does the timestamp nonce");
+        assert_eq(load64(&r1 + 56), 0, "no blocking draw: the chain verifies");
+    }
+
+    var r2[72];
+    var e2 = _t_rng_run(2, &r2);
+    assert_eq(e2, 0, "pre-5.6 kernel: the child ran with GRND_INSECURE refused (EINVAL)");
+    assert_eq(load64(&r2 + 32), 1, "pre-5.6 kernel: uuid_v4 retried with the blocking draw, not the fallback");
+    assert_eq(_t_is_v4(&r2), 1, "pre-5.6 kernel: the id is a v4 UUID");
+    assert_eq(load64(&r2 + 40), 0, "pre-5.6 kernel: all three keygens make a key");
+    assert_eq(load64(&r2 + 48), 0, "pre-5.6 kernel: the nonce is drawn");
+    return 0;
 }
 
 fn test_entry_create() {
@@ -270,6 +453,34 @@ fn test_entry_verify() {
     var e = entry_new(SEV_INFO, src, act, det, prev);
 
     assert(entry_verify(e) == 1, "entry verify valid");
+}
+
+# ⚠ 2.11.4: `entry_verify` compares the WHOLE stored hash. Its rewrite to hash
+# into the stack spells the length out, and a mutation comparing 63 of the 64
+# characters passed every test: a tampered entry changes every character of its
+# hash, so nothing had a stored hash wrong in one place only.
+fn test_entry_verify_whole_hash() {
+    var e = entry_new(SEV_INFO, str_from("s"), str_from("a"), str_from("{}"), str_from(""));
+    var good = entry_hash(e);
+    assert_eq(entry_verify(e), 1, "entry_verify: an intact entry verifies");
+    # One character changed, at each of the 64 positions.
+    var caught = 0;
+    var pos = 0;
+    while (pos < 64) {
+        var t = str_clone(good);
+        var d = str_data(t);
+        if (load8(d + pos) == 48) { store8(d + pos, 49); } else { store8(d + pos, 48); }
+        entry_set_hash(e, t);
+        if (entry_verify(e) == 0) { caught += 1; }
+        pos += 1;
+    }
+    assert_eq(caught, 64, "entry_verify: a stored hash wrong in one character fails, at every position");
+    entry_set_hash(e, str_new(str_data(good), 63));
+    assert_eq(entry_verify(e), 0, "entry_verify: a stored hash one character short fails");
+    entry_set_hash(e, str_cat(good, str_from("0")));
+    assert_eq(entry_verify(e), 0, "entry_verify: a stored hash one character long fails");
+    entry_set_hash(e, good);
+    assert_eq(entry_verify(e), 1, "entry_verify: and the intact hash verifies again");
 }
 
 fn test_entry_tamper() {
@@ -628,6 +839,168 @@ fn test_chain_append_nokeep() {
     assert(str_eq(r1, r2) == 0, "nokeep: retaining head advances too");
     assert(str_eq(r2, chain_head_hash(rt)) == 1, "nokeep: retaining head is the last entry's");
     assert(chain_verify(rt) == 0, "nokeep: a retaining chain built this way verifies");
+    return 0;
+}
+
+# ⚠ 2.11.4: `chain_append_a`, the append whose entry lives in the caller's
+# allocator (issue 2026-11-05, from agnostic). What has to hold, together:
+# the entry is in the arena and the global heap gains nothing; the chain still
+# links across an arena reset, so it kept its own copy of the head (the arena is
+# poisoned after the reset, so a pointer into it would not read the hash);
+# and the entry hashes exactly as `entry_new`'s would.
+#
+# The poison is zeros, not a pattern: a Str box left pointing into the arena then
+# reads as "", so a regression fails its assertion by name instead of handing a
+# garbage length to memcpy and taking the suite down.
+fn _t_poison_arena(al) {
+    reset_via(al);
+    var junk = alloc_via(al, 2048);
+    memset(junk, 0, 2048);
+    reset_via(al);
+    return 0;
+}
+
+fn test_chain_append_a() {
+    var al = arena_allocator(65536);
+    var ar = allocator_state(al);
+    var src = str_from("agnostic");
+    var act = str_from("login");
+    var det = str_from("user=alice");
+
+    var c = chain_new_streaming();
+    var u0 = arena_used(ar);
+    var e1 = chain_append_a(al, c, SEV_INFO, src, act, det);
+    assert(e1 != 0, "append_a: returns an entry");
+    assert_eq(arena_used(ar) - u0, entry_in_size(0), "append_a: the entry is one block in the arena");
+    assert_eq(entry_verify(e1), 1, "append_a: the entry verifies");
+    assert_eq(str_len(entry_prev_hash(e1)), 0, "append_a: the first entry is the genesis");
+    assert(str_eq(chain_head_hash(c), entry_hash(e1)) == 1, "append_a: the head is the entry's hash");
+    assert(chain_head_hash(c) != entry_hash(e1), "append_a: the chain holds its own copy, not the entry's Str");
+    assert_eq(chain_len(c), 0, "append_a: a streaming chain still retains nothing");
+
+    var held = chain_head_hash(c);
+    var h1 = str_clone(held);
+    var e2 = chain_append_a(al, c, SEV_WARNING, src, act, det);
+    assert(str_eq(entry_prev_hash(e2), entry_hash(e1)) == 1, "append_a: the second entry links to the first");
+    assert(str_eq(held, h1) == 1, "append_a: a head a caller holds survives the next append");
+    assert_eq(entry_verify(e2), 1, "append_a: the second entry verifies");
+    var h2 = str_clone(entry_hash(e2));
+
+    # The reset a request handler makes, then poison: the chain must not read the arena.
+    _t_poison_arena(al);
+    var e3 = chain_append_a(al, c, SEV_INFO, src, act, det);
+    assert(str_eq(entry_prev_hash(e3), h2) == 1, "append_a: links to the head across an arena reset");
+    assert_eq(entry_verify(e3), 1, "append_a: an entry made after the reset verifies");
+
+    # Zero global heap per append, the request shape: append, reset, repeat.
+    # Two details shapes: agnostic's key=value (the raw path) and {} (the object emitter).
+    var det_obj = str_from("{}");
+    var g0 = alloc_used();
+    var gi = 0;
+    while (gi < 100) {
+        chain_append_a(al, c, SEV_INFO, src, act, det);
+        chain_append_a(al, c, SEV_INFO, src, act, det_obj);
+        reset_via(al);
+        gi += 1;
+    }
+    assert_eq((alloc_used() - g0) / 100, 0, "append_a: the global heap gains nothing per append");
+
+    # Same bytes as entry_new: copy the arena entry's id and timestamp into an
+    # entry_new entry with the same fields, and the hashes must agree.
+    var pa = str_from("abc");
+    var blk = alloc(entry_in_size(3));
+    var ein = entry_new_in(blk, SEV_ERROR, src, act, str_from("{\"k\":[1,2]}"), pa);
+    var eg = entry_new(SEV_ERROR, src, act, str_from("{\"k\":[1,2]}"), pa);
+    memcpy(eg, ein, 16);
+    entry_set_timestamp(eg, str_clone(entry_timestamp(ein)));
+    assert(str_eq(entry_compute_hash(eg), entry_hash(ein)) == 1,
+      "entry_new_in: the same hash as entry_new over the same fields");
+    assert(str_eq(entry_hash_algorithm(ein), entry_hash_algorithm(eg)) == 1, "entry_new_in: the same algorithm name");
+    assert(entry_prev_hash(ein) != pa, "entry_new_in: prev_hash is a copy");
+    assert(str_eq(entry_prev_hash(ein), pa) == 1, "entry_new_in: an exact copy");
+
+    # A RETAINING chain keeps its entries, so they come from the global heap.
+    var rc = chain_new();
+    var ru = arena_used(ar);
+    var r1 = chain_append_a(al, rc, SEV_INFO, src, act, det);
+    chain_append_a(al, rc, SEV_INFO, src, act, det);
+    assert_eq(arena_used(ar), ru, "append_a: a retaining chain does not use the arena");
+    assert_eq(chain_len(rc), 2, "append_a: a retaining chain keeps both");
+    assert_eq(chain_verify(rc), 0, "append_a: and they verify");
+    assert(vec_get(chain_entries(rc), 0) == r1, "append_a: the entry returned is the one kept");
+
+    # No allocator: the ordinary append.
+    var nc = chain_new_streaming();
+    var n1 = chain_append_a(0, nc, SEV_INFO, src, act, det);
+    assert(n1 != 0, "append_a: a = 0 appends on the global heap");
+    assert(str_eq(chain_head_hash(nc), entry_hash(n1)) == 1, "append_a: and moves the head");
+
+    # An allocator that refuses: 0, and the chain is as it was.
+    var tiny = arena_allocator(64);
+    var head_before = chain_head_hash(c);
+    assert_eq(chain_append_a(tiny, c, SEV_INFO, src, act, det), 0, "append_a: a refused block returns 0");
+    assert(chain_head_hash(c) == head_before, "append_a: and leaves the head alone");
+    return 0;
+}
+
+# ⚠ 2.11.4: `chain_rewind`, the undo for a write the store refused. agnostic
+# put the head back with `chain_set_prev_hash(c, entry_prev_hash(e))`, which with
+# an arena entry would leave the chain pointing into the arena.
+# 1 when chain `c` has a head and it equals `h`. Null-safe, so a regression that
+# leaves no head fails its assertion instead of faulting the suite.
+fn _t_head_is(c, h) {
+    var hh = chain_head_hash(c);
+    if (hh == 0 || h == 0) { return 0; }
+    return str_eq(hh, h);
+}
+
+fn test_chain_rewind() {
+    var al = arena_allocator(65536);
+    var src = str_from("s");
+    var act = str_from("a");
+    var det = str_from("{}");
+
+    var c = chain_new_streaming();
+    var e1 = chain_append_a(al, c, SEV_INFO, src, act, det);
+    var h1 = str_clone(entry_hash(e1));
+    var e2 = chain_append_a(al, c, SEV_INFO, src, act, det);
+    assert_eq(chain_rewind(c, e1), 0, "rewind: an entry that is not the head changes nothing");
+    assert(_t_head_is(c, entry_hash(e2)) == 1, "rewind: the head is still the latest");
+    assert_eq(chain_rewind(c, e2), 1, "rewind: the latest entry rewinds");
+    assert(_t_head_is(c, h1) == 1, "rewind: the head is its predecessor again");
+
+    # Across the reset: the rewound head is the chain's copy, not e2's prev box.
+    _t_poison_arena(al);
+    var e3 = chain_append_a(al, c, SEV_INFO, src, act, det);
+    assert(str_eq(entry_prev_hash(e3), h1) == 1, "rewind: the next entry links to the predecessor, after the reset");
+
+    # Back to the genesis: no head, so the next entry starts the chain.
+    var g = chain_new_streaming();
+    var g1 = chain_append_a(al, g, SEV_INFO, src, act, det);
+    assert_eq(chain_rewind(g, g1), 1, "rewind: the first entry rewinds");
+    assert(chain_head_hash(g) == 0, "rewind: to no head at all");
+    var g2 = chain_append_a(al, g, SEV_INFO, src, act, det);
+    assert_eq(str_len(entry_prev_hash(g2)), 0, "rewind: the next entry is the genesis");
+
+    # An ordinary streaming append rewinds the same way.
+    var o = chain_new_streaming();
+    var o1 = chain_append(o, SEV_INFO, src, act, det);
+    var o2 = chain_append(o, SEV_INFO, src, act, det);
+    assert_eq(chain_rewind(o, o2), 1, "rewind: a chain_append entry rewinds too");
+    assert(_t_head_is(o, entry_hash(o1)) == 1, "rewind: to its predecessor");
+
+    # A retaining chain drops the entry.
+    var r = chain_new();
+    chain_append(r, SEV_INFO, src, act, det);
+    var r2 = chain_append(r, SEV_INFO, src, act, det);
+    assert_eq(chain_rewind(r, r2), 1, "rewind: a retaining chain drops its last entry");
+    assert_eq(chain_len(r), 1, "rewind: one entry left");
+    assert_eq(chain_rewind(r, r2), 0, "rewind: the dropped entry is not there to drop again");
+    var r3 = chain_append(r, SEV_INFO, src, act, det);
+    assert_eq(chain_verify(r), 0, "rewind: the retaining chain verifies after it");
+    assert(r3 != 0, "rewind: and takes the next append");
+    assert_eq(chain_rewind(0, r3), 0, "rewind: a null chain is 0");
+    assert_eq(chain_rewind(r, 0), 0, "rewind: a null entry is 0");
     return 0;
 }
 
@@ -4572,6 +4945,289 @@ fn test_patrastore_verify() {
     sys_unlink("/tmp/libro_test_ps3.patra.wal");
 }
 
+# ⚠ 2.11.4: `patrastore_append` keeps nothing on the global heap. It formatted
+# the id into a fresh 37-byte buffer and boxed an absent agent id with
+# `str_from("")`: 72 bytes a row, measured, for the life of the process.
+fn test_patrastore_append_allocates_nothing() {
+    sys_unlink("/tmp/libro_test_ps_noalloc.patra");
+    sys_unlink("/tmp/libro_test_ps_noalloc.patra.wal");
+    var ps = patrastore_open(str_from("/tmp/libro_test_ps_noalloc.patra"));
+    patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+    var c = chain_new_streaming();
+    var src = str_from("agnostic");
+    var act = str_from("login");
+    var det = str_from("user=alice");
+    var e = chain_append(c, SEV_INFO, src, act, det);
+    var ea = chain_append_with_agent(c, SEV_INFO, src, act, det, str_from("agent-7"));
+    patrastore_append(ps, e);
+    patrastore_append(ps, ea);
+    var g0 = alloc_used();
+    var i = 0;
+    var ok = 0;
+    while (i < 50) {
+        if (patrastore_append(ps, e) == PATRA_OK) { ok += 1; }
+        if (patrastore_append(ps, ea) == PATRA_OK) { ok += 1; }
+        i += 1;
+    }
+    assert_eq((alloc_used() - g0) / 100, 0, "patrastore_append: the global heap gains nothing per row");
+    assert_eq(ok, 100, "patrastore_append: every row was written");
+    patrastore_flush(ps);
+    var back = patrastore_load_all(ps);
+    assert_eq(vec_len(back), 102, "patrastore_append: and reads back");
+    if (vec_len(back) == 102) {
+        assert(str_eq(uuid_format(entry_id(vec_get(back, 101))), uuid_format(entry_id(ea))) == 1,
+          "patrastore_append: the stack-formatted id round-trips");
+        assert(str_eq(entry_agent_id(vec_get(back, 101)), str_from("agent-7")) == 1,
+          "patrastore_append: an agent id round-trips");
+        assert(entry_agent_id(vec_get(back, 100)) == 0, "patrastore_append: no agent id reads back as none");
+    }
+    patrastore_close(ps);
+    sys_unlink("/tmp/libro_test_ps_noalloc.patra");
+    sys_unlink("/tmp/libro_test_ps_noalloc.patra.wal");
+}
+
+# ⚠ 2.11.4: the streaming read (issue 2026-11-05, from agnostic).
+# `patrastore_each` and `patrastore_verify_streamed` must see what the load paths
+# see, row for row and hash for hash, over every field shape the store holds (an
+# empty details, JSON with numbers, an agent id, plain text); fail where
+# `patrastore_load_and_verify` fails, at the same index; and keep nothing.
+var _t_each_n = 0;
+var _t_each_idx_ok = 1;
+var _t_each_agents = 0;
+fn _t_each_collect(ctx, e, i) {
+    if (i != _t_each_n) { _t_each_idx_ok = 0; }
+    _t_each_n = _t_each_n + 1;
+    if (entry_agent_id(e) != 0) { _t_each_agents = _t_each_agents + 1; }
+    if (ctx != 0) { vec_push(ctx, str_clone(entry_hash(e))); }
+    if (entry_verify(e) == 0) { _t_each_idx_ok = 0; }
+    return 0;
+}
+
+fn _t_each_stop_at_2(ctx, e, i) {
+    if (i == 2) { return 1; }
+    return 0;
+}
+
+fn test_patrastore_streamed_read() {
+    var path = "/tmp/libro_test_ps_stream.patra";
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_test_ps_stream.patra.wal");
+    var ps = patrastore_open(str_from(path));
+    var c = chain_new_streaming();
+    var src = str_from("auth");
+    patrastore_append(ps, chain_append(c, SEV_INFO, src, str_from("a0"), str_from("{}")));
+    patrastore_append(ps, chain_append(c, SEV_WARNING, src, str_from("a1"), str_from("")));
+    patrastore_append(ps, chain_append(c, SEV_ERROR, src, str_from("a2"), str_from("{\"n\":1.50,\"k\":[1,2]}")));
+    patrastore_append(ps, chain_append_with_agent(c, SEV_INFO, src, str_from("a3"), str_from("{}"),
+        str_from("agent-7")));
+    patrastore_append(ps, chain_append(c, SEV_SECURITY, src, str_from("a4"), str_from("user=alice")));
+
+    # A row with an empty algorithm column, as rows written before the column
+    # was filled are: both read paths take HASH_ALGORITHM, so it still verifies.
+    assert_eq(patra_exec(_patrastore_db(ps), "UPDATE audit_entries SET halg = '' WHERE act = 'a4'"), PATRA_OK,
+      "verify streamed: (precondition) one algorithm column emptied");
+    assert_eq(patrastore_verify_streamed(ps), 5, "verify streamed: five entries verify");
+    var loaded = patrastore_load_and_verify(ps);
+    assert_eq(libro_is_error(loaded), 0, "verify streamed: and the load path agrees");
+
+    var hashes = vec_new();
+    _t_each_n = 0;
+    _t_each_idx_ok = 1;
+    _t_each_agents = 0;
+    assert_eq(patrastore_each(ps, &_t_each_collect, hashes), 5, "each: visits five entries");
+    assert_eq(_t_each_idx_ok, 1, "each: indexes run 0..4, and every scratch entry verifies");
+    assert_eq(_t_each_agents, 1, "each: an empty agent column reads as no agent, as the load does");
+    var same = 1;
+    var hi = 0;
+    while (hi < 5 && libro_is_error(loaded) == 0) {
+        if (str_eq(vec_get(hashes, hi), entry_hash(vec_get(loaded, hi))) == 0) { same = 0; }
+        hi += 1;
+    }
+    assert_eq(same, 1, "each: the same entries, in the same order, as patrastore_load_all");
+    assert_eq(patrastore_each(ps, &_t_each_stop_at_2, 0), 3, "each: a visitor that answers 1 stops the walk");
+    assert_eq(_t_err_code(patrastore_each(0, &_t_each_stop_at_2, 0)), LIBRO_ERR_STORE, "each: no store is an error");
+    assert_eq(_t_err_code(patrastore_verify_streamed(0)), LIBRO_ERR_STORE, "verify streamed: no store is an error");
+
+    # Edit a row: the streamed verify fails where the load path fails.
+    var h2 = str_clone(vec_get(hashes, 2));
+    var db = _patrastore_db(ps);
+    assert_eq(patra_exec(db, "UPDATE audit_entries SET act = 'zz' WHERE act = 'a2'"), PATRA_OK,
+      "verify streamed: (precondition) the row was edited");
+    var err = patrastore_verify_streamed(ps);
+    assert_eq(_t_err_code(err), LIBRO_ERR_INTEGRITY, "verify streamed: an edited row is an integrity error");
+    assert_eq(_t_err_index(err), 2, "verify streamed: naming the edited row");
+    assert_eq(_t_err_index(patrastore_load_and_verify(ps)), 2, "verify streamed: the load path names the same row");
+
+    # Delete the genesis: the first entry left links to nothing.
+    assert_eq(patra_exec(db, "DELETE FROM audit_entries WHERE act = 'a0'"), PATRA_OK,
+      "verify streamed: (precondition) the genesis was deleted");
+    var gerr = patrastore_verify_streamed(ps);
+    assert_eq(_t_err_index(gerr), 0, "verify streamed: a deleted genesis fails at entry 0");
+    assert_eq(_t_err_index(patrastore_load_and_verify(ps)), 0, "verify streamed: as the load path does");
+
+    # Read the first error only now, after two more walks over a table whose rows
+    # have moved: an error pointing into its freed result set would read another
+    # row's hash here.
+    if (_t_err_code(err) == LIBRO_ERR_INTEGRITY) {
+        assert(str_eq(error_expected(err), h2) == 1, "verify streamed: the error holds a copy of the stored hash");
+        assert_eq(str_len(error_actual(err)), 64, "verify streamed: and the hash it computed");
+    }
+    patrastore_close(ps);
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_test_ps_stream.patra.wal");
+
+    # What it keeps: nothing a row, where the load keeps every field.
+    var p2 = "/tmp/libro_test_ps_stream2.patra";
+    sys_unlink(p2);
+    sys_unlink("/tmp/libro_test_ps_stream2.patra.wal");
+    var ps2 = patrastore_open(str_from(p2));
+    patrastore_set_sync_mode(ps2, PATRA_SYNC_BATCH);
+    var c2 = chain_new_streaming();
+    var d0 = str_from("{}");
+    var d1 = str_from("user=alice");
+    var act = str_from("login");
+    var k = 0;
+    while (k < 50) {
+        patrastore_append(ps2, chain_append(c2, SEV_INFO, src, act, d0));
+        patrastore_append(ps2, chain_append(c2, SEV_INFO, src, act, d1));
+        k += 1;
+    }
+    patrastore_flush(ps2);
+    var v0 = alloc_used();
+    var vn = patrastore_verify_streamed(ps2);
+    var v1 = alloc_used();
+    _t_each_n = 0;
+    patrastore_each(ps2, &_t_each_collect, 0);
+    var v2 = alloc_used();
+    var all = patrastore_load_all(ps2);
+    var v3 = alloc_used();
+    assert_eq(vn, 100, "verify streamed: 100 entries verify");
+    assert_eq(_t_each_n, 100, "each: visits 100");
+    assert_eq((v1 - v0) / 100, 0, "verify streamed: keeps nothing per entry");
+    assert_eq((v2 - v1) / 100, 0, "each: keeps nothing per entry");
+    assert((v3 - v2) / vec_len(all) > 300, "load_all: keeps every field, for comparison");
+    patrastore_close(ps2);
+    sys_unlink(p2);
+    sys_unlink("/tmp/libro_test_ps_stream2.patra.wal");
+}
+
+# ⚠ 2.11.4: THE FREELIST, COUNTED. `alloc_used()` sees only the bump heap, and
+# every hash took two freelist blocks (the hasher and its SHA-256 context) that
+# nothing gave back. The 2.10.0 zero-allocation assertion above could not see
+# them. In poison mode the freelist keeps a list of the blocks it has handed out
+# and not had back, and `fl_live_count()` reads it: so each path here runs in
+# poison mode, and the count must not move. Poison mode also fills a freed block,
+# so a path that read a block after freeing it would show up as a wrong hash.
+fn _t_fl_live_begin() {
+    fl_poison_enable();
+    return fl_live_count();
+}
+
+fn _t_fl_live_end(n0) {
+    var n = fl_live_count() - n0;
+    fl_poison_disable();
+    return n;
+}
+
+fn test_hashing_keeps_no_freelist_block() {
+    var src = str_from("s");
+    var act = str_from("a");
+    var det = str_from("{\"k\":1}");
+    var e = entry_new(SEV_INFO, src, act, det, str_from(""));
+    var n0 = _t_fl_live_begin();
+    var ok = 1;
+    var i = 0;
+    while (i < 20) {
+        if (entry_verify(e) != 1) { ok = 0; }
+        entry_compute_hash(e);
+        i += 1;
+    }
+    assert_eq(_t_fl_live_end(n0), 0, "freelist: hashing and verifying an entry keep no block");
+    assert_eq(ok, 1, "freelist: and the entry still verifies with freed blocks poisoned");
+
+    var entries = vec_new();
+    var prev = libro_empty_str();
+    i = 0;
+    while (i < 8) {
+        var x = entry_new(SEV_INFO, src, act, det, prev);
+        vec_push(entries, x);
+        prev = entry_hash(x);
+        i += 1;
+    }
+    # The counted window holds only calls that hash and return a value; a Merkle
+    # tree keeps its nodes, so merkle_build is checked for its root below instead.
+    var root0 = merkle_tree_root(merkle_build(entries));
+    var ts = str_from("2026-12-21T00:00:00Z");
+    var alg = str_from("sha256");
+    var n1 = _t_fl_live_begin();
+    var v = verify_chain(entries, 0);
+    var lh = merkle_leaf_hash(entry_hash(vec_get(entries, 0)));
+    var hd = tree_head_digest(root0, 8, ts, alg);
+    assert_eq(_t_fl_live_end(n1), 0, "freelist: verify_chain, a Merkle leaf hash and a tree head digest keep no block");
+    assert_eq(v, 0, "freelist: the chain verifies");
+    assert_eq(str_len(lh), 64, "freelist: the leaf hash is made");
+    assert_eq(str_len(hd), 64, "freelist: the tree head digest is made");
+    fl_poison_enable();
+    var root1 = merkle_tree_root(merkle_build(entries));
+    fl_poison_disable();
+    assert(str_eq(root0, root1) == 1, "freelist: the Merkle root is the same with freed blocks poisoned");
+
+    # The streaming appends: nothing per append, beyond what the caller owns.
+    var st = chain_new_streaming();
+    chain_append_nokeep(st, SEV_INFO, src, act, det);
+    chain_append_nokeep(st, SEV_INFO, src, act, det);
+    var n2 = _t_fl_live_begin();
+    i = 0;
+    while (i < 20) { chain_append_nokeep(st, SEV_INFO, src, act, det); i += 1; }
+    assert_eq(_t_fl_live_end(n2), 0, "freelist: a nokeep append keeps no block");
+
+    var al = arena_allocator(8192);
+    var sa = chain_new_streaming();
+    chain_append_a(al, sa, SEV_INFO, src, act, det);
+    var n3 = _t_fl_live_begin();
+    i = 0;
+    while (i < 20) { chain_append_a(al, sa, SEV_INFO, src, act, det); reset_via(al); i += 1; }
+    assert_eq(_t_fl_live_end(n3), 0, "freelist: an arena append keeps no block");
+
+    var sg = chain_new_streaming();
+    var n4 = _t_fl_live_begin();
+    i = 0;
+    while (i < 20) { entry_free(chain_append(sg, SEV_INFO, src, act, det)); i += 1; }
+    assert_eq(_t_fl_live_end(n4), 0, "freelist: an ordinary streaming append keeps only the entry it returns");
+    return 0;
+}
+
+fn test_patrastore_keeps_no_freelist_block() {
+    var path = "/tmp/libro_test_ps_fl.patra";
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_test_ps_fl.patra.wal");
+    var ps = patrastore_open(str_from(path));
+    patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+    var al = arena_allocator(8192);
+    var c = chain_new_streaming();
+    var src = str_from("agnostic");
+    var act = str_from("login");
+    var det = str_from("user=alice");
+    patrastore_append(ps, chain_append_a(al, c, SEV_INFO, src, act, det));
+    reset_via(al);
+    var n0 = _t_fl_live_begin();
+    var i = 0;
+    while (i < 20) {
+        patrastore_append(ps, chain_append_a(al, c, SEV_INFO, src, act, det));
+        reset_via(al);
+        i += 1;
+    }
+    assert_eq(_t_fl_live_end(n0), 0, "freelist: an audited request (arena append, then store) keeps no block");
+    patrastore_flush(ps);
+    var n1 = _t_fl_live_begin();
+    var vn = patrastore_verify_streamed(ps);
+    assert_eq(_t_fl_live_end(n1), 0, "freelist: a streamed verify keeps no block");
+    assert_eq(vn, 21, "freelist: and verifies all 21");
+    patrastore_close(ps);
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_test_ps_fl.patra.wal");
+}
+
 fn test_patrastore_query() {
     sys_unlink("/tmp/libro_test_ps4.patra");
     var ps = patrastore_open(str_from(
@@ -4937,6 +5593,7 @@ fn main() {
 
     test_group("UUID");
     test_uuid_v4();
+    test_uuid_v4_without_getrandom();
 
     test_group("String comparison");
     test_str_cmp();
@@ -4945,6 +5602,7 @@ fn main() {
     test_entry_create();
     test_entry_verify();
     test_entry_tamper();
+    test_entry_verify_whole_hash();
     test_entry_with_agent();
 
     test_group("Chain verification");
@@ -4968,6 +5626,8 @@ fn main() {
     test_chain_append();
     test_chain_streaming();
     test_chain_append_nokeep();
+    test_chain_append_a();
+    test_chain_rewind();
     test_chain_append_batch();
     test_chain_append_with_agent();
     test_chain_rotate();
@@ -5177,6 +5837,10 @@ fn main() {
     test_patrastore_append_load();
     test_patrastore_rejects_overlong_field();
     test_patrastore_verify();
+    test_patrastore_append_allocates_nothing();
+    test_patrastore_streamed_read();
+    test_hashing_keeps_no_freelist_block();
+    test_patrastore_keeps_no_freelist_block();
     test_patrastore_query();
     test_patrastore_by_source();
     test_patrastore_transaction();
