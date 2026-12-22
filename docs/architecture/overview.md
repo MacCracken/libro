@@ -35,17 +35,20 @@ libro (Cyrius library, single-file compilation)
 ├── streaming      — MQTT-style pub/sub with `*` and `#` wildcards
 ├── proof_json     — Pretty-printed JSON emitter + lossless round-trip parser
 │                    (object-shape inclusion paths preserve side bit)
-└── tpm_anchor     — [opt-in via -D LIBRO_TPM] TPM 2.0 sealed WitnessAnchor
-                     wrapper. Default builds skip this entirely.
+├── tpm_anchor     — [opt-in via -D LIBRO_TPM] TPM 2.0 sealed WitnessAnchor
+│                    wrapper. Default builds skip this entirely.
+└── tsa_verify     — [opt-in via -D LIBRO_TSA] the TSA's signature and certificate
+                     chain on an RFC 3161 token, through sigil's CMS verifier
 ```
 
-**21 default + 1 opt-in (TPM) library modules.** Authoritative
+**21 default + 2 opt-in (TPM, TSA) library modules.** Authoritative
 list in `cyrius.cyml` `[lib] modules`; CI enforces it matches the
 non-#ifdef-gated include list in `src/main.cyr`. `tpm_anchor.cyr`
-is deliberately excluded from `[lib].modules` so the default
-`dist/libro.cyr` bundle doesn't link sigil-tpm's tpm_* surface;
-consumers wanting TPM build from source with `-D LIBRO_TPM` or
-vendor the module directly.
+and `tsa_verify.cyr` are deliberately excluded from `[lib].modules`
+so the default `dist/libro.cyr` bundle links neither sigil's tpm_*
+surface nor its X.509 / RSA / CMS code. A consumer that wants one
+lists it beside the bundle in `[deps.libro] modules`, with sigil's
+modules for it (see `guides/integration.md` for the TSA recipe).
 
 ## Design Principles
 

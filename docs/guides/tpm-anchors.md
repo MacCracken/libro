@@ -230,7 +230,7 @@ shipped CI workflow only covers the API-correctness contract.
 Open work on TPM anchors (a re-seal API, PCR baseline integration,
 sealed-anchor JSON serialization, key rotation and sealed-file
 cleanup, a real-TPM CI runner) is tracked in the
-[roadmap](../development/roadmap.md) under **2.16.0 — TPM anchors**.
+[roadmap](../development/roadmap.md) under **2.17.0 — TPM anchors**.
 Two present limitations not covered above:
 
 - **A `tpm_anchor` does not serialize.** `sealed_ctx` is an opaque

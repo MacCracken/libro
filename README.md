@@ -11,7 +11,7 @@ Libro provides an append-only, SHA-256 hash-linked audit chain where every event
 
 ```
 libro (Cyrius library, single-file compilation)
-  ├── 21 library modules under src/ + 1 opt-in (src/tpm_anchor.cyr, -D LIBRO_TPM)
+  ├── 21 library modules under src/ + 2 opt-in (tpm_anchor.cyr, -D LIBRO_TPM; tsa_verify.cyr, -D LIBRO_TSA)
   ├── SHA-256 (FIPS 180-4) + Ed25519 (RFC 8032) via sigil
   ├── SQL persistence via patra (v1.17.3 bundled)
   ├── Nested scalar-aware canonical JSON hashing
@@ -51,7 +51,7 @@ Consumers:
 - **Ed25519 signatures** — per-entry signing via sigil, key rotation via `key_id`
 - **Integrity proofs** — signed tree heads, inclusion/consistency proofs, anchor bundles; JSON export via `proof_to_json`
 - **Witness anchoring** — self-hashing anchors with meta-chain support
-- **RFC 3161 timestamping** — hand-rolled DER encode/decode; a response is refused unless its token names the attested hash and echoes the request's nonce (the TSA's signature is not checked)
+- **RFC 3161 timestamping** — hand-rolled DER encode/decode; a response is refused unless its token names the attested hash and echoes the request's nonce. The TSA's signature and certificate chain are checked by the opt-in `ts_attestation_verify_tsa` (`-D LIBRO_TSA`)
 - **Streaming** — MQTT-style pub/sub with wildcard topic matching (`*`, `#`)
 - **Kernel audit** — AGNOS `/proc/agnos/audit` integration
 - **Structured tracing** — sakshi instrumentation on all key operations
@@ -72,7 +72,7 @@ cyriusup install "$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/.*"([
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests (1096 assertions default / 1108 with -D LIBRO_TPM, 0 failures expected)
+# Run tests (1096 assertions default / 1108 with -D LIBRO_TPM / 1146 with -D LIBRO_TSA, 0 failures expected)
 ./build/libro
 
 # Run benchmarks
@@ -146,8 +146,8 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 ## Project structure
 
 ```
-src/main.cyr             Entry point + 1096/1108 inline tests (default / LIBRO_TPM)
-src/*.cyr                21 library modules + src/tpm_anchor.cyr (opt-in via -D LIBRO_TPM)
+src/main.cyr             Entry point + 1096/1108/1146 inline tests (default / LIBRO_TPM / LIBRO_TSA)
+src/*.cyr                21 library modules + src/tpm_anchor.cyr and src/tsa_verify.cyr (opt-in)
 benches/libro_core.bcyr  18 core benchmarks (sha256/chain/merkle/sign/PQ/hybrid)
 benches/libro_io.bcyr    12 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
 benches/libro_proof.bcyr  3 proof-path benchmarks (unsigned + signed + to_json)

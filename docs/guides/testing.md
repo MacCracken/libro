@@ -19,8 +19,14 @@ cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && \
     ./build/libro_tpm   # 1108 assertions: 1096 default + 12 TPM-gated
 
+# Optional: opt-in TSA signature build (sigil's CMS, X.509 and RSA modules).
+cyrius deps --features tsa
+CYRIUS_DCE=1 cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa && \
+    ./build/libro_tsa   # 1146 assertions: 1096 default + 50 TSA-gated
+# Both at once: --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM, 1158 assertions.
+
 # Restore the thin, tpm-free default afterwards — a bare `cyrius deps` does
-# NOT undo the above (it leaves one extra lock entry: 113 vs the honest 112).
+# NOT undo the above (it leaves their files in lib/ and extra lock entries).
 rm -rf lib && cyrius lib sync --full && cyrius deps
 
 # Benchmarks (three binaries — cc5 5.4.2 fixup-table cap forced the core/io
@@ -83,10 +89,13 @@ The group list, in declaration order:
   entry_sig with the new slot-2 fields
 - TPM-sealed anchors (LIBRO_TPM, opt-in) — 2.5.0 sealed-anchor battery
   (only built when `-D LIBRO_TPM` is set)
+- TSA signatures (LIBRO_TSA, opt-in) — 2.13.0: tokens OpenSSL signed under a
+  throwaway CA, and the forgeries (`tests/tsa_tokens.cyr`)
 - Gap coverage (retention / query / CSV / compliance presets / merkle
   16-leaf / stream recv-drain / filestore multi-append)
 
-**Total: 1096 assertions default / 1108 with `-D LIBRO_TPM`** across
+**Total: 1096 assertions default / 1108 with `-D LIBRO_TPM` / 1146 with
+`-D LIBRO_TSA` / 1158 with both** across
 these groups. Count moves with every sprint; the source of truth is
 the output of `./build/libro`, not this document.
 
@@ -309,6 +318,7 @@ They exist to prevent regression of classes already caught in audits:
 | Specific-struct raw-offset guard | 2.0.1 + 2.0.2 | `load64(c+N)`, `load64(ip+N)`, etc. outside defining file |
 | Per-file allowlist | 2.0.4 (extended 2.5.0) | new raw-offset param names appearing in unregistered files; 2.5.0 registers `ta` for `src/tpm_anchor.cyr` |
 | TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (1096 → 1108 assertions) |
+| TSA-opt-in build check | 2.13.0 | `-D LIBRO_TSA` build + tests pass, alone (1146) and with TPM (1158) |
 | No raw syscalls | 2.10.3 | any `syscall(` outside a comment in `src/`, `benches/`, `fuzz/`, `tests/` — call the stdlib wrapper (`sys_*`, `xlseek`, `random_bytes`, `eprint`, `clock_epoch_secs`) |
 | Dist freshness | 1.1.1 (sidecar 2.10.7) | `dist/libro.cyr` or its `dist/libro.deps` sidecar missing or stale vs `src/`; `cyrius distlib` must also exit 0 |
 | Uninitialized-patra repro | 2.10.8 | `tests/patra_uninit.cyr` — a process that never calls `patra_init()`; `patrastore_open` must return 0, not SIGSEGV (the suite's own `main` runs `patra_init` first, so it cannot cover this) |

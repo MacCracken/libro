@@ -91,6 +91,7 @@ stdlib = [
 [features]
 default = []
 tpm = ["sigil_tpm"]
+tsa = ["sigil_tsa"]
 
 # Thin sigil surface, NOT the monolithic dist/sigil.cyr and NOT a `sigil`
 # entry in `[deps].stdlib`. Both are the monolith, which inlines the x509 /
@@ -123,6 +124,26 @@ modules = [
 git = "https://github.com/MacCracken/sigil.git"
 tag = "3.13.15"
 modules = ["dist/sigil-tpm.cyr"]
+optional = true
+
+# CMS verification (cms_verify) and what it needs, for src/tsa_verify.cyr.
+# Resolved and auto-included only under `--features tsa`. Source modules, not
+# dist/sigil-cms.cyr: the bundle repeats what deps.sigil's already carries. The
+# order is sigil's own. The tag stays below 3.14.9 for the reason above: from there
+# x509 and cms include src/log.cyr, a path that does not exist here.
+[deps.sigil_tsa]
+git = "https://github.com/MacCracken/sigil.git"
+tag = "3.14.8"
+modules = [
+    "src/sha384.cyr",
+    "src/bignum.cyr",
+    "src/ecdsa_p384.cyr",
+    "src/ec_ct.cyr",
+    "src/ecdsa_p256.cyr",
+    "src/x509.cyr",
+    "src/rsa.cyr",
+    "src/cms.cyr",
+]
 optional = true
 
 # patra stays a git dep rather than a `[deps].stdlib` fold entry: bote

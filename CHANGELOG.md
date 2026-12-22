@@ -5,6 +5,83 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.0] - 2026-12-21
+
+**libro can now tell whether a trusted TSA signed a timestamp token.** 2.12.0 made an
+attestation name its hash, but anyone can write a token that names a hash. The new check is
+opt-in, behind `-D LIBRO_TSA`, because it needs sigil's CMS, X.509 and RSA code. It closes the
+rest of the 2.8.11 audit's Finding 15. A default build is unchanged (584,264 B, +16).
+
+### Added: `ts_attestation_verify_tsa` (`src/tsa_verify.cyr`, opt-in)
+
+- **`ts_attestation_verify_tsa(a, hash, root_der, root_len, at_unix)`** checks that the token is
+  for `hash`, that its CMS signature verifies, that the signer's certificate is for
+  timestamping alone, and that it chains to the one root the caller passes. It returns a
+  `TsaVerify` code. ⚠ `TSA_VALID` is 0, like `ANCHOR_VALID`.
+- **`at_unix` is when the certificates must be valid**: the time now for a fresh token, or
+  `TSA_AT_TOKEN_TIME` for an archived one whose certificate has expired. 0 is refused: sigil's
+  verifier reads it as "skip the dates".
+- **The hash and time come from the bytes the signature covers**, as sigil located them, not
+  from libro's own walk of the token. Two parsers could disagree about what was signed.
+- It allocates nothing that outlives the call and uses about 56 KB of stack.
+- **Not checked: revocation.** Refused as `TSA_UNSUPPORTED`: SHA-1, several signers, ECDSA with
+  SHA-512.
+
+### Added: the `tsa` feature and `[deps.sigil_tsa]`
+
+- Eight sigil source modules at **3.14.8**, one patch behind `[deps.sigil]`. From 3.14.9 two of
+  them include `src/log.cyr`, a path only sigil's own tree has. 3.14.9 added reasons to the log
+  there and changed no answer. Built and tested alone and together with `tpm`, which brings a
+  third sigil tag into one build.
+- **A consumer lists `src/tsa_verify.cyr` beside `dist/libro.cyr`** in `[deps.libro] modules`. The
+  recipe is in `integration.md` and was built and run from a separate project, which is how
+  the need for the `slice` stdlib module was found.
+
+### Tests
+
+**1096 default (unchanged); 1146 with `-D LIBRO_TSA` (+50), 1158 with TPM too.** Six new test
+functions, over tokens OpenSSL signed under a throwaway CA (`tests/tsa_tokens.cyr`). Each
+fixture's note gives `openssl ts -verify`'s own verdict. libro agrees on all but one: OpenSSL
+accepts the SHA-1 signature.
+
+- Refused: a token signed under an attacker's root with the same name; a hash rewritten inside
+  a signed token; one bit of the signature; certificates for the web, for two uses, or not
+  critically for timestamping; a TSTInfo the TSA signed as plain data; an expired certificate;
+  a missing certificate; two signers; detached content.
+- One byte in three of a signed token is changed, one at a time. No accepted token says
+  anything but what was signed.
+
+**Live tokens from seven TSAs, under their real roots.** DigiCert, Sectigo, GlobalSign, Certum and
+Microsoft verify, in 4 to 9 ms, and are refused under another root. Apple's is SHA-1.
+⚠ FreeTSA's is ECDSA over SHA-512, which OpenSSL accepts and sigil does not support. For
+Microsoft the anchor was its intermediate, since its root is not in the system store.
+
+**Mutation-checked:** 23 of 24 mutations fail the suite. The other changes nothing: with sigil's
+parse failure ignored, the empty message it leaves is refused on the next line. The first
+sweep left six alive. One was real: signed content that is not a TSTInfo would have been
+judged by whatever the previous token left on the stack, and no fixture had such content.
+
+### CI
+
+A `TSA-opt-in build + test` step builds `tsa` alone and `tsa,tpm` together, and checks that the
+TSA tests were in the binary.
+
+### Docs
+
+- `integration.md`: checking the signature, choosing `at_unix`, and the consumer manifest.
+- T17, SECURITY.md, `standards-mapping`, `overview`, `dependency-watch` and `testing` updated.
+- **The roadmap's later themes move up one minor**, since this took 2.13.0: Allocation is
+  2.14.0, Query 2.15.0, Storage 2.16.0, TPM anchors 2.17.0, Canonical form 2.18.0.
+
+### Verification
+
+- **Tests:** default 1096 / 0, `tpm` 1108 / 0, `tsa` 1146 / 0, both 1158 / 0. TPM builds print the
+  documented `_sigil_random_fill` duplicate; the others print no warning.
+- **CI:** every step of `ci.yml` but the toolchain install and the bench-history upload passes
+  in fresh clones.
+- **dist:** regenerated (8,585 lines); `dist/libro.deps` is still `hashmap`. The bundle gets the
+  token walk split into parts the new module calls, and no new public function.
+
 ## [2.12.0] - 2026-12-21
 
 **An RFC 3161 attestation now names the hash it attests.** libro read a TSA's response only far

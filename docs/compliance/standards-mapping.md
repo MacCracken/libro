@@ -107,13 +107,14 @@ sense.
   imprints; SHA-1 is refused.
 
 **What libro does not verify:**
-- The TSA's CMS signature over the token. An attestation proves "this
-  token names this hash", not "a trusted TSA attested to it at that
-  time": anyone can write a token. The attestation's `created_at` is
-  the local clock.
-- A consumer relying on RFC 3161 evidence verifies the stored token
-  itself against the TSA's certificate chain. CMS signature
-  verification is under roadmap 2.x.x.
+- In a default build, the TSA's CMS signature over the token. An
+  attestation then proves "this token names this hash", not "a trusted
+  TSA attested to it at that time": anyone can write a token. The
+  attestation's `created_at` is the local clock.
+- With `-D LIBRO_TSA` (2.13.0), `ts_attestation_verify_tsa` checks the
+  signature, the certificate's timeStamping purpose and the path to a
+  root the caller pins (RFC 5652, RFC 5280, RFC 3161 §2.3). Revocation
+  is not checked, and SHA-1 signatures are refused.
 
 ## Consumer Responsibilities
 
@@ -246,6 +247,10 @@ Libro's supply chain is short and auditable:
   TPM 2.0 primitives for the opt-in `-D LIBRO_TPM` build; absent
   entirely from default builds. Held behind `[deps.sigil]` until
   two sigil bundles compile together again (CHANGELOG `[2.11.4]`).
+- **sigil (TSA)**: pinned in `cyrius.cyml` `[deps.sigil_tsa] tag =
+  "3.14.8"`, `optional` and gated behind the `tsa` feature. CMS, X.509,
+  RSA and ECDSA for the opt-in `-D LIBRO_TSA` build; absent from
+  default builds.
 - **patra**: pinned in `cyrius.cyml` `[deps.patra] tag = "1.17.3"`
   (`lib/patra.cyr`). Carries the prepared-statement / group-commit
   / STR-btree features libro 2.4+ uses.
@@ -275,7 +280,7 @@ no transitive graph to audit.
 | Lossless proof JSON RT | Yes (2.6.0) | Limited | Limited | No |
 | Digital signatures | Ed25519 / ML-DSA-65 / hybrid (sigil 3.0) | Various | Various | AWS KMS |
 | Post-quantum signing | **Yes** (FIPS 204 ML-DSA-65 + hybrid) | No (planned) | No (planned) | No |
-| Trusted timestamps | RFC 3161 client; token bound to the hash and nonce, TSA signature not verified (consumer pairs TSA and verifies it) | Consumer | Built-in | AWS |
+| Trusted timestamps | RFC 3161 client; token bound to the hash and nonce, TSA signature and chain verified with `-D LIBRO_TSA` (consumer pairs TSA and pins its root) | Consumer | Built-in | AWS |
 | Hardware-rooted attestation | **Yes** (TPM-sealed anchors, opt-in) | No | No | AWS Nitro |
 | Key rotation | `key_id` on every entry | Built-in | Built-in | KMS |
 | Append-only store | MemoryStore / FileStore / PatraStore | Cloud Spanner | Redis + Cloud | S3 |

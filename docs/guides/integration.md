@@ -158,11 +158,64 @@ Use `ts_attestation_for_request`, not `ts_attestation_new`, whenever the
 request is at hand: only it can check the nonce. Both refuse a response
 whose token names another hash.
 
-⚠ **libro does not check the TSA's signature.** Anyone can write a token
-that names your hash. For evidence, keep the token
-(`ts_attestation_token`, hex DER) and verify it against the TSA's
-certificate chain, for example with
-`openssl ts -verify -digest <hash> -token_in -in token.der -CAfile tsa-ca.pem`.
+⚠ **Up to here, anyone could have written the token.** The checks above are
+about what it says. Whether a TSA said it is the next section.
+
+### Checking the TSA's signature: `ts_attestation_verify_tsa` (2.13.0, opt-in)
+
+It checks the token's signature, that the signer's certificate is for
+timestamping alone, and a path from it to a root certificate you trust.
+Libro ships no roots: get the TSA's from the TSA, and pin it.
+
+```cyrius
+var v = ts_attestation_verify_tsa(att, merkle_tree_root(tree), root_der, root_len, get_epoch_secs());
+if (v != TSA_VALID) {
+    # TSA_UNTRUSTED, TSA_BAD_SIGNATURE, TSA_NOT_BOUND, ... (the reason is logged)
+}
+```
+
+⚠ **`TSA_VALID` is 0**, as `ANCHOR_VALID` is. Compare with it; do not write
+`if (v)`.
+
+The last argument is when the certificates must be valid. For a token you just
+received, pass the time now. For an archived one whose TSA certificate has
+expired since, pass `TSA_AT_TOKEN_TIME`, which judges them at the time in the
+token. That trusts that the TSA's key was not stolen after it expired, since a
+thief can write any time. Re-stamp long-lived evidence before the certificate
+runs out if that matters to you.
+
+The TSA must have sent its certificates, which libro's requests ask for.
+Revocation is not checked. RSA, and ECDSA P-256 / P-384 with SHA-256 or
+SHA-384, are supported; SHA-1 is refused. Checked against live tokens from
+DigiCert, Sectigo, GlobalSign, Certum and Microsoft, 4 to 9 ms each. FreeTSA
+(ECDSA over SHA-512) and Apple (SHA-1) answer `TSA_UNSUPPORTED`. A thread that
+calls it needs 56 KB of free stack.
+
+**In a consumer's `cyrius.cyml`**, list the module beside the bundle, sigil's
+modules for it, and `slice` in the stdlib list:
+
+```toml
+[deps]
+stdlib = [ "...", "slice" ]
+
+[deps.libro]
+git = "https://github.com/MacCracken/libro.git"
+tag = "2.13.0"
+modules = ["dist/libro.cyr", "src/tsa_verify.cyr"]
+
+[deps.sigil_tsa]
+git = "https://github.com/MacCracken/sigil.git"
+tag = "3.14.8"           # not 3.14.9 or later: see libro's cyrius.cyml
+modules = ["src/sha384.cyr", "src/bignum.cyr", "src/ecdsa_p384.cyr", "src/ec_ct.cyr",
+           "src/ecdsa_p256.cyr", "src/x509.cyr", "src/rsa.cyr", "src/cms.cyr"]
+```
+
+That needs `[deps.sigil]` with libro's own thin module list, not the full sigil
+bundle, which already carries this code. Inside libro it is
+`--features tsa -D LIBRO_TSA`.
+
+Without the module, keep the token (`ts_attestation_token`, hex DER) and check it
+with `openssl ts -verify -digest <hash> -token_in -in token.der -CAfile tsa-ca.pem`.
 
 ## Portable Chain Snapshot — `chain_export` / `chain_import`
 

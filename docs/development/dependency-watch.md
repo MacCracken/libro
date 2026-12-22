@@ -12,6 +12,7 @@ and what to watch when upgrading.
 | Cyrius toolchain | `cyrius.cyml` `cyrius = "…"` | **6.7.24** | `~/.cyrius/bin/cyriusly install …` (canonical `scripts/install.sh`) | Compiler + bundled stdlib |
 | sigil            | `cyrius.cyml` `[deps.sigil] tag = "…"`     | **3.14.9** | `cyrius deps` → `lib/sigil-mldsa.cyr` + `lib/sigil_{sha_ni,sha256,hex}.cyr` | SHA-256, Ed25519, ML-DSA-65, hybrid verify, hex. **Thin sub-surface, not the monolithic `dist/sigil.cyr`** (see below) |
 | sigil (tpm)      | `cyrius.cyml` `[deps.sigil_tpm] tag = "…"` | **3.13.15** | `cyrius deps --features tpm` → `lib/sigil_tpm_sigil-tpm.cyr` | TPM 2.0 primitives (`tpm_seal` / `tpm_unseal` / `tpm_detect`). **Optional** — activated only by the `tpm` feature for the `-D LIBRO_TPM` build |
+| sigil (tsa)      | `cyrius.cyml` `[deps.sigil_tsa] tag = "…"` | **3.14.8** | `cyrius deps --features tsa` → `lib/sigil_tsa_*.cyr` (8 source modules) | CMS / X.509 / RSA / ECDSA for `src/tsa_verify.cyr`. **Optional** — activated only by the `tsa` feature |
 | patra            | `cyrius.cyml` `[deps.patra] tag = "…"`     | **1.17.3** | `cyrius deps` → `lib/patra.cyr` | SQL storage + prepared statements + group commit + STR btree indexes |
 
 Zero third-party crates. No transitive graph to audit.
@@ -19,7 +20,7 @@ Zero third-party crates. No transitive graph to audit.
 **Two structural changes since the 2.7.x line (2.7.5 and 2.8.0):**
 
 1. **`agnosys` is gone.** libro's only agnosys surface was the TPM primitives used by `src/tpm_anchor.cyr`. The agnosys → agnodrm decomposition (2026-06-19) moved the trust stack into sigil, which promoted TPM to first-class at 3.9.0 — so 2.7.5 removed the separate `[deps.agnosys]` entry and TPM now resolves from the sigil pin. `src/tpm_anchor.cyr` is unchanged: same symbol names, different source.
-2. **The sigil surface is thin, and that is load-bearing.** `cyrius build` auto-includes every *active* `[deps.*]` module, so a fat dep dist lands in every binary whether or not `src/*.cyr` includes it. The monolithic `dist/sigil.cyr` inlines an x509/RSA/authenticode fold carrying ~13 MB of static `.bss` libro never calls — it put `build/libro` at ~14 MB. `[deps.sigil]` therefore pulls only `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`, and TPM sits behind the optional `tpm` feature so default builds never link it. The default binary is **584,248 B** at 2.12.0 (542,480 B at 2.11.4, 994,328 B at 2.11.3; that drop is cyrius 6.7.21's DCE dropping dead globals, see below). Do not "simplify" this back to the monolith. See CLAUDE.md quirk #9 — including the trap that any isolation test must be built **outside** the project dir, or the manifest auto-include silently pulls the full surface into your control build too.
+2. **The sigil surface is thin, and that is load-bearing.** `cyrius build` auto-includes every *active* `[deps.*]` module, so a fat dep dist lands in every binary whether or not `src/*.cyr` includes it. The monolithic `dist/sigil.cyr` inlines an x509/RSA/authenticode fold carrying ~13 MB of static `.bss` libro never calls — it put `build/libro` at ~14 MB. `[deps.sigil]` therefore pulls only `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`, and TPM sits behind the optional `tpm` feature so default builds never link it. The default binary is **584,264 B** at 2.13.0 (542,480 B at 2.11.4, 994,328 B at 2.11.3; that drop is cyrius 6.7.21's DCE dropping dead globals, see below). Do not "simplify" this back to the monolith. See CLAUDE.md quirk #9 — including the trap that any isolation test must be built **outside** the project dir, or the manifest auto-include silently pulls the full surface into your control build too.
 
 ## Upstream items libro is waiting on
 
@@ -69,6 +70,12 @@ sigil 3.14.1's TPM repairs.
 marker `sha_ni.cyr` and `mul64.cyr` use is not enough, because it guards the
 `include` line and a bundle has the body inline. Tested on the two 3.14.9
 bundles and filed with sigil 2026-12-21.
+
+**`[deps.sigil_tsa]` is held at 3.14.8 for the same `log.cyr`.** It pulls source
+modules, and from 3.14.9 `x509.cyr` and `cms.cyr` include `src/log.cyr`, which
+only sigil's own tree has: `error: cannot open include file: src/log.cyr`.
+3.14.9 added reasons to the log in those two files and changed no answer. When
+either pin moves, build all of: default, `tpm`, `tsa`, and `tsa,tpm`.
 
 *Resolved, for history: bayan's Unicode tables.* Through 2.11.3 about 307 KB of
 `lib/unicode/` tables rode into every build through sigil-mldsa's `# Requires`
@@ -124,7 +131,7 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   `cyriusly install <ver>` which calls it) is enough to change the
   toolchain.
 - Every toolchain bump needs a full test + fuzz + bench pass (1096
-  default / 1108 with `-D LIBRO_TPM`, 14 fuzz targets, 38 benches
+  default / 1108 with `-D LIBRO_TPM` / 1146 with `-D LIBRO_TSA`, 14 fuzz targets, 38 benches
   across three binaries) because codegen changes can surface subtle
   behavioral deltas. 2.1.0 jumped 5.4.7 → 5.10.34 in one step —
   pulled `secret var`, `getrandom`, `lib/ct.cyr`, `lib/keccak.cyr`,
@@ -146,7 +153,7 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
 - **Check capacity headroom, don't assume it.** `CYRIUS_STATS=1
   CYRIUS_DCE=1 cyrius build src/main.cyr <out>` reports `fn_table`,
   `identifiers`, `var_table` and `code_size` against their ceilings. At
-  2.12.0 libro is at `fn_table 3776 / 131072`, `identifiers 97221 /
+  2.13.0 libro is at `fn_table 3779 / 131072`, `identifiers 97289 /
   8388608` and `var_table 1540 / 1048576`. This
   matters because 6.4.75 fixed a P0 where `fn_table` growth past 8192
   silently corrupted six fn-indexed side tables and the DCE `live[]`
@@ -343,9 +350,11 @@ Two consequences worth keeping straight:
 Items that were blocked on upstream capability, and how each resolved.
 The current list, each item with its unblocker, is the roadmap's
 **2.x.x — Blocked upstream** section (`docs/development/roadmap.md`);
-the two blocked on sigil are RFC 3161 TSA signature verification and
-FIPS 140-3.
+the ones blocked on sigil are the two held-back tags, ECDSA over SHA-512
+for some TSAs, and FIPS 140-3.
 
+- **RFC 3161 TSA signature verification** — ✅ **shipped in libro 2.13.0**
+  (opt-in) via sigil 3.14.3's `cms_verify`.
 - **Post-quantum signatures (ML-DSA-65, FIPS 204)** — ✅ **shipped
   in libro 2.2.0** via sigil 3.0.0. Unblocker chain was Cyrius
   stdlib `lib/keccak.cyr` (delivered v5.7.x) → sigil 3.0

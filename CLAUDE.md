@@ -12,7 +12,7 @@
 
 - **Type**: Cyrius library (single-file compilation via `include`)
 - **License**: GPL-3.0-only
-- **Version**: 2.12.0 (2026-12-21)
+- **Version**: 2.13.0 (2026-12-21)
 - **Language**: [Cyrius](https://github.com/MacCracken/cyrius) 6.7.24 (pin in `cyrius.cyml` `cyrius = "..."` field)
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
@@ -25,16 +25,16 @@ Ten repos pin `[deps.libro]` directly (verified 2026-10-28 against the sibling c
 
 ## Current State
 
-- **Source**: 21 library modules in `[lib] modules` + 1 opt-in module (`src/tpm_anchor.cyr` behind `-D LIBRO_TPM`); `cyrius deps` resolves stdlib + sigil + patra (agnosys dropped at the agnosys → agnodrm decomposition — TPM now sourced from sigil ≥ 3.9.0)
+- **Source**: 21 library modules in `[lib] modules` + 2 opt-in modules (`src/tpm_anchor.cyr` behind `-D LIBRO_TPM`, `src/tsa_verify.cyr` behind `-D LIBRO_TSA`); `cyrius deps` resolves stdlib + sigil + patra (agnosys dropped at the agnosys → agnodrm decomposition — TPM now sourced from sigil ≥ 3.9.0)
 - **Benchmarks**: 38 across three binaries (`libro_core.bcyr` 21 + `libro_io.bcyr` 14 + `libro_proof.bcyr` 3 — split under cc5 5.4.2's then-16384 fixup-table cap, which cyrius 6.2.0 made growable; `libro_proof` gained `proof_to_json_25` in 2.7.2 once cyrius 6.1.23 cleared the long-standing bench-context hijack)
 - **Fuzz**: 1 harness (`fuzz/fuzz_libro.fcyr`, 14 targets)
-- **Tests**: 1096 default / 1108 with `-D LIBRO_TPM` (all pass)
-- **Binary**: 584,248 B default (2.12.0, measured; 542,480 B at 2.11.4, 994,328 B at 2.11.3). Capacity headroom: `fn_table 3776 / 131072`, `identifiers 97221 / 8388608`, `var_table 1540 / 1048576` (`CYRIUS_STATS=1`). **libro's library modules call no bayan function** (the canonical-JSON hasher has its own decoder, `json_str_decode` in `src/entry.cyr`); only `fuzz/fuzz_libro.fcyr` calls `json_parse`. The 452 KB drop at 2.11.4 is the toolchain: cyrius 6.7.21 (DC-7) drops globals and literals only dead code names, so the ~307 KB of `lib/unicode/` tables that bayan's `# Requires` pulled in are gone (`string_data` 400,629 → 41,799), and sigil 3.14.0 stopped `sigil-mldsa` requiring bayan at all. 2.11.3's source on the new pins builds to 516,008 B. See quirk #9 for the auto-include mechanism (always isolate binary-size probes OUTSIDE the project dir).
+- **Tests**: 1096 default / 1108 with `-D LIBRO_TPM` / 1146 with `-D LIBRO_TSA` / 1158 with both (all pass)
+- **Binary**: 584,264 B default (2.13.0, measured; 733,728 B with `tsa`; 542,480 B at 2.11.4, 994,328 B at 2.11.3). Capacity headroom: `fn_table 3779 / 131072`, `identifiers 97289 / 8388608`, `var_table 1540 / 1048576` (`CYRIUS_STATS=1`). **libro's library modules call no bayan function** (the canonical-JSON hasher has its own decoder, `json_str_decode` in `src/entry.cyr`); only `fuzz/fuzz_libro.fcyr` calls `json_parse`. The 452 KB drop at 2.11.4 is the toolchain: cyrius 6.7.21 (DC-7) drops globals and literals only dead code names, so the ~307 KB of `lib/unicode/` tables that bayan's `# Requires` pulled in are gone (`string_data` 400,629 → 41,799), and sigil 3.14.0 stopped `sigil-mldsa` requiring bayan at all. 2.11.3's source on the new pins builds to 516,008 B. See quirk #9 for the auto-include mechanism (always isolate binary-size probes OUTSIDE the project dir).
 - **Distribution artifact**: committed `dist/libro.cyr` + `dist/libro.deps` sidecar — produced by `cyrius distlib`, ~8.6k lines. Since cyrius 6.6.18 the bundle opens with a compile-verified `# Requires` block and the sidecar lists only the stdlib leaves the bundle needs beyond what sigil's and patra's own `# Requires` blocks bring (`hashmap` alone since 2.10.7). CI diffs both files. See `DEPS-PATTERN.md` for the contract.
 
 ## Dependencies
 
-- **sigil** — SHA-256, Ed25519, ML-DSA (+ hybrid), hex. Pulled as a THIN sub-surface, NOT the monolithic `dist/sigil.cyr` (2.8.0): `[deps.sigil]` = `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`; TPM (`tpm_seal`/`unseal`/`detect`) behind the optional `tpm` feature (`[deps.sigil_tpm]`). Constant-time compare (`ct_eq*`) comes from stdlib `lib/ct.cyr`, not sigil. See quirk #9. ⚠ **The two sigil tags differ: `[deps.sigil]` 3.14.9, `[deps.sigil_tpm]` 3.13.15.** From 3.14.9 on, sigil inlines an unguarded `log.cyr` into its bundles, so `sigil-mldsa` + `sigil-tpm` at one tag declare `const _SIGIL_LOG_MAX` twice, a hard error (3.14.10 too; filed with sigil 2026-12-21). The mix shares one name, `_sigil_random_fill`; compare every top-level name of the two bundles again before moving either tag, and **run the TPM build before calling a sigil bump done**, since CI does. sigil 3.14.9 also makes `lib/sakshi.cyr` a required leaf, harmless here since libro's enum is `LIBRO_ERR_*` (quirk #8).
+- **sigil** — SHA-256, Ed25519, ML-DSA (+ hybrid), hex. Pulled as a THIN sub-surface, NOT the monolithic `dist/sigil.cyr` (2.8.0): `[deps.sigil]` = `dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`; TPM (`tpm_seal`/`unseal`/`detect`) behind the optional `tpm` feature (`[deps.sigil_tpm]`). Constant-time compare (`ct_eq*`) comes from stdlib `lib/ct.cyr`, not sigil. See quirk #9. ⚠ **The two sigil tags differ: `[deps.sigil]` 3.14.9, `[deps.sigil_tpm]` 3.13.15.** From 3.14.9 on, sigil inlines an unguarded `log.cyr` into its bundles, so `sigil-mldsa` + `sigil-tpm` at one tag declare `const _SIGIL_LOG_MAX` twice, a hard error (3.14.10 too; filed with sigil 2026-12-21). The mix shares one name, `_sigil_random_fill`; compare every top-level name of the two bundles again before moving either tag, and **build default, `tpm`, `tsa` and `tsa,tpm` before calling a sigil bump done**, since CI does. ⚠ **`[deps.sigil_tsa]` is 3.14.8**: eight source modules (CMS, X.509, RSA, ECDSA) for `src/tsa_verify.cyr`, and from 3.14.9 two of them include `src/log.cyr`, a path only sigil has. 3.14.9 changed no answer in them. sigil's `cms_verify` reads a time of 0 as "skip the dates"; libro's one gate before it refuses anything below 1. sigil 3.14.9 also makes `lib/sakshi.cyr` a required leaf, harmless here since libro's enum is `LIBRO_ERR_*` (quirk #8).
 - **patra** — SQL-backed storage (pinned v1.17.3 via `[deps.patra]` tag; resolved into `lib/patra.cyr` by `cyrius deps` from upstream `dist/patra.cyr` — `lib/` is gitignored, the tag pin is the contract). Both need the `O_NOFOLLOW` / `O_DIRECTORY` stdlib symbols of cyrius ≥ 6.6.4. **The sigil tag must equal the sigil version the pinned cyrius folds** (6.7.24 folds 3.14.9, the tag). Through cyrius 6.6.10 a consumer that also listed the `sigil` fold (bote) compiled both in one unit, and 3.13.x changed the arity of the ML-DSA sponge helpers — libro 2.10.3's 3.12.18 thin set against the 3.13.4 fold was 5 arity errors in bote. From 6.6.11 the resolver keeps the fold over a thin profile of a stdlib leaf, so such a consumer compiles only the fold, and libro's tag decides only the sigil commit its lock pins. The patra tag equals the patra version the pinned cyrius folds (6.7.24 folds 1.17.3), so the vendored `lib/patra.cyr` is the fold byte for byte and libro tests the same patra bote gets through `dist/libro.cyr`. No `path` line is committed in `cyrius.cyml`. Since cyrius 6.7.6 a default resolve ignores one and builds the tag (with a hint); `CYRIUS_LOCAL=<dep>` builds the sibling checkout into `build/local-deps/lib/`, leaving `lib/` and the lock untouched. **`patrastore_open` refuses before `patra_init()` has run** (2.10.8, `_ps_patra_ready`). Since 2.11.1 it asks patra's public `patra_initialized()` (patra ≥ 1.16.1), so `src/` reads no private patra global. patra 1.16.1 also made `patra_open` refuse in that state on its own, so the suite's `_ps_patra_ready` assertions, not the open assertions, are what pin libro's guard. The test clears patra's private `_patra_inited` to simulate the state.
 - **sakshi** — structured tracing (Cyrius stdlib)
 
@@ -77,6 +77,11 @@ CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./
 cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && ./build/libro_tpm
 rm -rf lib && cyrius lib sync --full && cyrius deps   # restores the thin, tpm-free default
+
+# TSA opt-in build — expect "1146 passed, 0 failed" (1158 with tpm too:
+# --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM). Same re-sync afterwards.
+cyrius deps --features tsa
+CYRIUS_DCE=1 cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa && ./build/libro_tsa
 
 # Fuzz
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && timeout 10 ./build/fuzz_libro
@@ -134,13 +139,13 @@ from findings → post-review benchmarks → docs audit → repeat if heavy.
 ## Project Structure
 
 ```
-src/main.cyr            Entry point — 248 test functions (1096 / 1108 assertions) +
-                        21 module includes (+ tpm_anchor behind -D LIBRO_TPM)
+src/main.cyr            Entry point — 254 test functions (1096 assertions; 1108 TPM, 1146 TSA) +
+                        21 module includes (+ tpm_anchor / tsa_verify behind their defines)
 src/*.cyr               Library modules (21 files: error, hasher, entry, verify,
                         query, retention, chain, store, export, review, merkle,
                         signing, anchoring, timestamping, proof, kernel_audit,
                         file_store, chain_io, patra_store, streaming, proof_json)
-                        + src/tpm_anchor.cyr (opt-in)
+                        + src/tpm_anchor.cyr, src/tsa_verify.cyr (opt-in)
 benches/libro_core.bcyr 21 core benchmarks (crypto/chain/merkle/sign/batch/streaming append/timestamp)
 benches/libro_io.bcyr   14 i/o benchmarks (export/review/anchor/stream/filestore/patrastore)
 benches/libro_proof.bcyr 3 proof-path benchmarks (build unsigned/signed + to_json)
@@ -149,6 +154,7 @@ fuzz/fuzz_libro.fcyr    Fuzz harnesses (no-crash assertions)
 tests/                  patra_uninit.cyr — standalone PatraStore-before-patra_init repro, run in CI
                         ts_tokens.cyr — RFC 3161 fixtures made by OpenSSL, included by the suite,
                         fuzz and the core bench
+                        tsa_tokens.cyr — signed tokens and forgeries, -D LIBRO_TSA only
 lib/                    Vendored Cyrius stdlib + patra v1.17.3 bundle
 build/                  Compiled binaries (gitignored)
 scripts/version-bump.sh Syncs VERSION + cyrius.cyml

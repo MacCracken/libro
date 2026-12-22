@@ -1,6 +1,6 @@
 # Libro Threat Model
 
-**Last updated:** 2026-12-21 (libro 2.12.0)
+**Last updated:** 2026-12-21 (libro 2.13.0)
 **Status:** Living document — updated on material change to trust
 boundaries or defended classes.
 
@@ -91,7 +91,7 @@ rowhammer; the future federated / multi-node deployment modes.
 | Chain integrity              | SHA-256 hash-linkage, `verify_chain`, `chain_verify`|
 | Entry authenticity           | Polymorphic per-entry sigs: Ed25519 / ML-DSA-65 / hybrid (2.2 / 2.3) |
 | Chain-head authenticity      | Signed Tree Head (STH) in `IntegrityProof`; signature over `tree_head_digest(root, tree_size, timestamp, algorithm)` (2.8.12) |
-| Timestamp evidence (limited) | RFC 3161 response in `ts_attestation`: DER shape, granted PKIStatus, the token's hash and (with the request) its nonce checked (2.12.0); the TSA's signature is **not** verified (T17) |
+| Timestamp evidence (limited) | RFC 3161 response in `ts_attestation`: DER shape, granted PKIStatus, the token's hash and (with the request) its nonce checked (2.12.0); the TSA's signature and chain with `-D LIBRO_TSA` (2.13.0; T17) |
 | Signing key secrecy          | `secret var` stack window during keygen (2.1.1); heap-resident sk cleared via alg-aware `signing_key_zeroize` (2.2/2.3 cover both slots) |
 | Cross-chain consistency      | Witness anchoring (`WitnessAnchor` meta-chain)      |
 | Anchor authenticity (opt-in) | TPM-sealed self-hash under PCR policy (2.5.0, `-D LIBRO_TPM`) |
@@ -279,7 +279,7 @@ swap them. libro does not defend against pre-zeroize memory reads.
 Consumers wanting hardware-backed key sealing can run libro behind
 TPM-backed PCR policy gates (2.5.0 `tpm_anchor` covers anchor
 sealing; per-key TPM sealing is not implemented, and is tracked
-under roadmap 2.16.0). See [`docs/guides/tpm-anchors.md`](../guides/tpm-anchors.md)
+under roadmap 2.17.0). See [`docs/guides/tpm-anchors.md`](../guides/tpm-anchors.md)
 for the trust model.
 
 ### T7 — Side-channel leakage (OUT OF SCOPE for 2.x)
@@ -460,7 +460,7 @@ record.
 the shortest round trip. They agree on every short decimal
 expansion, not on every value (`1e100`, for one), so a consumer re-deriving a
 digest with a JCS library can disagree; changing either form is a
-preimage change (roadmap 2.17.0). Chains, proofs and anchors written
+preimage change (roadmap 2.18.0). Chains, proofs and anchors written
 before 2.8.12 do not verify, and there is no migration path: the old
 preimage was unsound, so consumers re-export and re-anchor. Findings:
 `docs/audit/2026-08-22-audit.md` (1, 11, 25) and
@@ -505,7 +505,7 @@ that verifies proofs outside `proof_verify_signed` /
 `docs/audit/2026-08-22-audit.md` (3, 4, 5) and
 `docs/audit/2026-08-22-audit-2.md` (3, 4).
 
-### T17 — RFC 3161 token (PARTIAL — bound to the hash, not authenticated)
+### T17 — RFC 3161 token (bound to the hash; authenticated with `-D LIBRO_TSA`)
 
 **Attack:** Attacker presents a timestamp attestation as evidence
 that a hash (a Merkle root, say) existed at a given time, using a
@@ -532,16 +532,29 @@ fabricated one.
   non-minimal lengths are refused, and a PKIStatus is one byte. A
   nine-byte status ending in eight zeros used to read as granted.
 
-**Residual:** libro does **not** verify the TSA's CMS signature.
-Anyone can write a token naming any hash, time and nonce, so an
-attestation proves "this token names this hash", not "a trusted TSA
-attested to it at that time". The time in `ts_token_info` is what the
-token claims; the attestation's `created_at` is libro's local clock. A
-consumer relying on RFC 3161 evidence verifies the stored token
-against the TSA's certificate chain. CMS verification is under roadmap
-2.x.x; sigil 3.14.3 ships the `cms_verify` it needs. See
-`ts_attestation_new`'s scope comment in `src/timestamping.cyr` and
-`docs/audit/2026-08-22-audit.md` (Finding 15).
+- **A forged token is refused** (2.13.0, opt-in) by
+  `ts_attestation_verify_tsa`: the CMS signature, a signer certificate
+  whose extendedKeyUsage is critical and timeStamping alone, and a path
+  to the root the caller passes. The hash is read from the bytes the
+  signature covers, not from a second parse. sigil's verifier treats a
+  time of 0 as "skip the dates"; libro refuses it.
+
+**Residual:**
+- **A default build does not authenticate tokens.** Without
+  `-D LIBRO_TSA` an attestation proves "this token names this hash", not
+  "a trusted TSA attested to it at that time": anyone can write one.
+  The consumer checks the stored token itself, or opts in.
+- **Revocation is not checked.** A TSA certificate revoked for key
+  compromise still verifies.
+- **`TSA_AT_TOKEN_TIME` trusts the token's own clock**, so it accepts a
+  token written later with an expired certificate's stolen key.
+- A token with only the older SigningCertificate attribute (Sectigo's)
+  verifies, but that attribute is a SHA-1 hash sigil does not compare.
+- `ts_token_info` reports what a token claims, and `created_at` is
+  libro's local clock.
+
+See `ts_attestation_new`'s scope comment in `src/timestamping.cyr`,
+`src/tsa_verify.cyr`, and `docs/audit/2026-08-22-audit.md` (Finding 15).
 
 ## Residual risk summary
 
@@ -555,9 +568,9 @@ against the TSA's certificate chain. CMS verification is under roadmap
 | Consumer rollback discipline       | Consumer            | Integration guidance      |
 | Anchor tampering                   | Mitigated, hardware-sealed opt-in (2.5.0) | TPM anchor |
 | Unknown parser bug in import paths | Fuzz-covered        | Ongoing fuzz sweep        |
-| Canonical-form / Merkle preimage   | Mitigated (2.8.11 / 2.8.12) | ADR 0007; preimage version discriminator tracked under roadmap 2.17.0 |
+| Canonical-form / Merkle preimage   | Mitigated (2.8.11 / 2.8.12) | ADR 0007; preimage version discriminator tracked under roadmap 2.18.0 |
 | Proof binding in consumer code     | Consumer            | `_against` / `merkle_verify_inclusion` verifiers |
-| RFC 3161 token authenticity        | Bound to hash and nonce (2.12.0); signature not verified | CMS signature: roadmap 2.x.x |
+| RFC 3161 token authenticity        | Bound to hash and nonce (2.12.0); signature verified with `-D LIBRO_TSA` (2.13.0) | Revocation: consumer |
 
 ## Unsafe code
 
@@ -591,6 +604,11 @@ The equivalent discipline is enforced through:
   ⚠ Held behind `[deps.sigil]`, because two sigil bundles from 3.14.9
   on do not compile together. The TPM build therefore lacks sigil
   3.14.1's TPM repairs (CHANGELOG `[2.11.4]`).
+- **sigil TSA pin** in `cyrius.cyml` `[deps.sigil_tsa] tag = "3.14.8"`,
+  `optional` behind the `tsa` feature: sigil's CMS, X.509, RSA and
+  ECDSA modules as source. A default build has none of that parsing
+  surface. Held below 3.14.9, whose modules include a path only sigil's
+  tree has; 3.14.9 changed no answer in them.
 - **patra pin** in `cyrius.cyml` `[deps.patra] tag = "1.17.3"`.
   Same as above. Pins the prepared-statement / group-commit /
   STR-btree feature set.
@@ -640,3 +658,6 @@ cyrius 6.7.24, sigil 3.14.9 (TPM 3.13.15), patra 1.17.3.
 
 2.12.0 (2026-12-21): T17 rewritten for the hash and nonce binding and
 the truncated request nonce it exposed.
+
+2.13.0 (2026-12-21): T17 records the opt-in TSA signature check and
+what it leaves; the sigil TSA pin added to the supply chain.

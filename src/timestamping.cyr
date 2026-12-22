@@ -622,27 +622,41 @@ fn _ts_walk_token(p, end, t) {
     if (ew_end == 0 || ew_end != s3) { return 0; }
     var os, os_end = _ts_take(ew, ew_end, DER_OCTET_STRING);
     if (os_end == 0 || os_end != ew_end) { return 0; }
-    var ti, ti_end = _ts_take(os, os_end, DER_SEQUENCE);
-    if (ti_end == 0 || ti_end != os_end) { return 0; }
+    return _ts_walk_content(os, os_end, t);
+}
+
+# Walk the signed content in [p, end), one TSTInfo and nothing after it, into
+# `t`. Returns 1 or 0.
+fn _ts_walk_content(p, end, t) {
+    var ti, ti_end = _ts_take(p, end, DER_SEQUENCE);
+    if (ti_end == 0 || ti_end != end) { return 0; }
     return _ts_walk_tst_info(ti, ti_end, t);
 }
 
-# Decode the hex token `token_hex` into a freelist buffer and walk it into `t`.
-# Returns the buffer, which the caller frees once it is done with `t`, or 0.
-fn _ts_open_token(token_hex, t) {
+# The bytes of the hex token `token_hex`, str_len / 2 of them, in a freelist
+# buffer the caller frees, or 0.
+fn _ts_decode_token(token_hex) {
     if (token_hex == 0) { return 0; }
     var hl = str_len(token_hex);
     if (hl < 2) { return 0; }
     var der = fl_alloc(hl / 2);
     if (der == 0) { return 0; }
-    if (hex_decode_into(str_data(token_hex), hl, der) == 1) {
-        if (_ts_walk_token(der, der + hl / 2, t) == 1) { return der; }
-    }
+    if (hex_decode_into(str_data(token_hex), hl, der) == 1) { return der; }
     fl_free(der);
     return 0;
 }
 
-# What a token says. ⚠ What it SAYS: the TSA's signature is not checked.
+# Decode `token_hex` and walk it into `t`. Returns the buffer, which the caller
+# frees once it is done with `t`, or 0.
+fn _ts_open_token(token_hex, t) {
+    var der = _ts_decode_token(token_hex);
+    if (der == 0) { return 0; }
+    if (_ts_walk_token(der, der + str_len(token_hex) / 2, t) == 1) { return der; }
+    fl_free(der);
+    return 0;
+}
+
+# What a token says. ⚠ What it SAYS: the TSA's signature is not checked here.
 #   hash_alg  a TsHashAlg           gen_time  the TSA's time, RFC 3339 in UTC,
 #   hash      hex Str                         with the token's own fraction if any
 #   serial    hex Str               nonce     hex Str, 0 when absent
@@ -698,10 +712,9 @@ fn ts_token_info_parse(token_hex) {
     return info;
 }
 
-# 1 when `token_hex` is a token whose messageImprint is `hash` (hex) under
-# `algorithm`, and, unless `nonce_hex` is 0, whose nonce is that one. Otherwise 0,
-# with the reason logged. Allocates nothing that outlives it.
-fn _ts_token_binds(token_hex, hash, algorithm, nonce_hex) {
+# 1 when the TSTInfo in `t` names `hash` (hex) under `algorithm`, and, unless
+# `nonce_hex` is 0, that nonce. Otherwise 0, with the reason logged.
+fn _ts_tst_binds(t, hash, algorithm, nonce_hex) {
     var want[64];
     var n = ts_hash_len(algorithm);
     if (hash == 0 || n == 0 || str_len(hash) != n * 2) {
@@ -712,31 +725,36 @@ fn _ts_token_binds(token_hex, hash, algorithm, nonce_hex) {
         sakshi_error("timestamping: hash is not hex", 29);
         return 0;
     }
+    if (_tst_alg(t) != algorithm) {
+        sakshi_error("timestamping: token is over another algorithm", 45);
+        return 0;
+    }
+    if (ct_eq_bytes_lens(_tst_hash(t), n, &want, n) == 0) {
+        sakshi_error("timestamping: token is for another hash", 39);
+        return 0;
+    }
+    if (nonce_hex == 0) { return 1; }
+    var ni[33];
+    var nl = _ts_nonce_int(nonce_hex, &ni);
+    var echoed = 0;
+    if (nl != 0 && _tst_nonce(t) != 0) {
+        echoed = ct_eq_bytes_lens(_tst_nonce(t), _tst_nonce_len(t), &ni, nl);
+    }
+    if (echoed == 0) {
+        sakshi_error("timestamping: token does not echo the nonce", 43);
+    }
+    return echoed;
+}
+
+# _ts_tst_binds over the hex token `token_hex`. Keeps nothing.
+fn _ts_token_binds(token_hex, hash, algorithm, nonce_hex) {
     var tb[64];
     var der = _ts_open_token(token_hex, &tb);
     if (der == 0) {
         sakshi_error("timestamping: token does not parse", 34);
         return 0;
     }
-    var ok = 0;
-    if (_tst_alg(&tb) != algorithm) {
-        sakshi_error("timestamping: token is over another algorithm", 45);
-    } elif (ct_eq_bytes_lens(_tst_hash(&tb), n, &want, n) == 0) {
-        sakshi_error("timestamping: token is for another hash", 39);
-    } else {
-        ok = 1;
-    }
-    if (ok == 1 && nonce_hex != 0) {
-        var ni[33];
-        var nl = _ts_nonce_int(nonce_hex, &ni);
-        ok = 0;
-        if (nl != 0 && _tst_nonce(&tb) != 0) {
-            ok = ct_eq_bytes_lens(_tst_nonce(&tb), _tst_nonce_len(&tb), &ni, nl);
-        }
-        if (ok == 0) {
-            sakshi_error("timestamping: token does not echo the nonce", 43);
-        }
-    }
+    var ok = _ts_tst_binds(&tb, hash, algorithm, nonce_hex);
     fl_free(der);
     return ok;
 }
@@ -758,8 +776,8 @@ struct ts_attestation { hash; subject; algorithm; token; tsa_url; created_at; }
 # is `hash` under `algorithm`. A genuine response for another hash is refused.
 # It does NOT verify the TSA's CMS signature over the token. Anyone can write a
 # token that says anything, so an attestation proves "this token names this
-# hash", not "a trusted TSA attested to it at that time". That needs the
-# signature checked against a TSA certificate chain; tracked on the roadmap.
+# hash", not "a trusted TSA attested to it at that time". That is
+# ts_attestation_verify_tsa, in the opt-in src/tsa_verify.cyr (2.13.0).
 #
 # This form has no request to compare with, so it cannot check the nonce. Use
 # ts_attestation_for_request when the request is at hand.

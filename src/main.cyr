@@ -107,6 +107,18 @@ include "src/tpm_anchor.cyr"
 #endif
 
 # ================================================================
+# TSA signature verification (2.13.0), opt-in via -D LIBRO_TSA
+# ================================================================
+#   cyrius deps --features tsa
+#   cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa
+# `--features tsa` resolves sigil's CMS, X.509 and RSA modules. Combines with tpm:
+# --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM.
+#ifdef LIBRO_TSA
+include "src/tsa_verify.cyr"
+include "tests/tsa_tokens.cyr"
+#endif
+
+# ================================================================
 # Tests
 # ================================================================
 
@@ -3267,10 +3279,23 @@ fn test_ts_attestation_verify_hash_checks_token() {
     assert_eq(ts_attestation_verify_hash(0, ha), 0, "verify: a null attestation");
 
     # Nothing kept, however often it is asked.
+    var tok = ts_attestation_token(a);
+    var nothex = str_from("30zz");
+    var nomsg = str_from("3000");
     var g0 = alloc_used();
     var n0 = _t_fl_live_begin();
     var i = 0;
     while (i < 20) { ts_attestation_verify_hash(a, ha); i += 1; }
+    # Refused tokens too: one that is not hex, and one that is not a token.
+    i = 0;
+    while (i < 20) {
+        ts_attestation_set_token(a, nothex);
+        ts_attestation_verify_hash(a, ha);
+        ts_attestation_set_token(a, nomsg);
+        ts_attestation_verify_hash(a, ha);
+        i += 1;
+    }
+    ts_attestation_set_token(a, tok);
     assert_eq(_t_fl_live_end(n0), 0, "verify: keeps no freelist block");
     assert_eq(alloc_used() - g0, 0, "verify: keeps no global heap");
 
@@ -5802,6 +5827,194 @@ fn test_patrastore_indexed_by_source() {
 }
 
 # ================================================================
+# TSA signature verification (2.13.0), under -D LIBRO_TSA
+# ================================================================
+# Fixtures and OpenSSL's verdict on each: tests/tsa_tokens.cyr.
+#ifdef LIBRO_TSA
+var _T_TSA_NOW = 1798000000;      # 2026-12-23, inside every certificate but OLD's
+
+# An attestation of `hash` holding the token `tok`, as one read back from storage:
+# ts_attestation_new is not asked, so what it would refuse reaches the verifier.
+fn _t_tsa_att(hash, tok) {
+    var a = fl_alloc(48);
+    ts_attestation_set_hash(a, str_from(hash));
+    ts_attestation_set_subject(a, TS_ENTRY_HASH);
+    ts_attestation_set_algorithm(a, TS_SHA256);
+    ts_attestation_set_token(a, tok);
+    ts_attestation_set_tsa_url(a, 0);
+    ts_attestation_set_created_at(a, 0);
+    return a;
+}
+
+fn _t_tsa_run(a, hash, root, at) {
+    var r = str_from(root);
+    return ts_attestation_verify_tsa(a, str_from(hash), hex_decode_str(r), str_len(r) / 2, at);
+}
+
+# The verdict on token `tok` for hash A under `root` at `at`.
+fn _t_tsa(tok, root, at) {
+    return _t_tsa_run(_t_tsa_att(TSF_HASH_A, str_from(tok)), TSF_HASH_A, root, at);
+}
+
+fn test_tsa_verify_accepts() {
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT, _T_TSA_NOW), TSA_VALID, "tsa: P-256 under the root");
+    assert_eq(_t_tsa(TSV_TOK_RSA, TSV_ROOT, _T_TSA_NOW), TSA_VALID, "tsa: RSA-2048 under the root");
+    assert_eq(_t_tsa(TSV_TOK_CHAIN, TSV_ROOT, _T_TSA_NOW), TSA_VALID, "tsa: through an intermediate");
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT, TSA_AT_TOKEN_TIME), TSA_VALID, "tsa: at the token's own time");
+}
+
+# ⚠ 2.13.0: THE GAP. Each of these names hash A, and ts_attestation_new takes the
+# first two: only the signature tells them from a real one.
+fn test_tsa_verify_refuses_forgeries() {
+    var forged = str_from(TSV_TOK_FORGED);
+    var resp = fl_alloc(24);
+    ts_response_set_status(resp, TS_GRANTED);
+    ts_response_set_token(resp, forged);
+    ts_response_set_status_string(resp, 0);
+    assert(ts_attestation_new(str_from(TSF_HASH_A), TS_ENTRY_HASH, TS_SHA256, resp) != 0,
+      "tsa: (precondition) a forged token names the hash and makes an attestation");
+    assert_eq(_t_tsa(TSV_TOK_FORGED, TSV_ROOT, _T_TSA_NOW), TSA_UNTRUSTED,
+      "tsa: a token from a root with the same name and another key");
+    assert_eq(_t_tsa(TSV_TOK_FORGED, TSV_ROOT_EVIL, _T_TSA_NOW), TSA_VALID, "tsa: (control) it is well signed");
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT_EVIL, _T_TSA_NOW), TSA_UNTRUSTED,
+      "tsa: the real token under the wrong root");
+
+    # A crafted token with a SignerInfo that signs nothing (tests/ts_tokens.cyr).
+    assert_eq(_t_ts_ok(TSF_TOK_PLAIN), 1, "tsa: (precondition) the unsigned token parses");
+    assert(_t_tsa(TSF_TOK_PLAIN, TSV_ROOT, _T_TSA_NOW) != TSA_VALID, "tsa: a token nobody signed");
+
+    # Rewrite the hash inside a good token, and ask for the new one.
+    var h = str_from(TSV_TOK_GOOD);
+    var n = str_len(h) / 2;
+    var d = hex_decode_str(h);
+    var ha = hex_decode_str(str_from(TSF_HASH_A));
+    var hb = hex_decode_str(str_from(TSF_HASH_B));
+    var i = 0;
+    var swapped = 0;
+    while (i + 32 <= n) {
+        if (memeq(d + i, ha, 32) == 1) { memcpy(d + i, hb, 32); swapped += 1; }
+        i += 1;
+    }
+    assert_eq(swapped, 1, "tsa: (precondition) the hash is in the token once");
+    var edited = hex_encode_str(d, n);
+    assert_eq(_t_tsa_run(_t_tsa_att(TSF_HASH_B, edited), TSF_HASH_B, TSV_ROOT, _T_TSA_NOW), TSA_BAD_SIGNATURE,
+      "tsa: a hash rewritten inside a signed token");
+
+    # The last byte of the token is the last byte of the signature.
+    var d2 = hex_decode_str(h);
+    store8(d2 + n - 1, load8(d2 + n - 1) ^ 1);
+    assert_eq(_t_tsa_run(_t_tsa_att(TSF_HASH_A, hex_encode_str(d2, n)), TSF_HASH_A, TSV_ROOT, _T_TSA_NOW),
+      TSA_BAD_SIGNATURE, "tsa: one bit of the signature");
+}
+
+fn test_tsa_verify_refuses_wrong_signers() {
+    assert_eq(_t_tsa(TSV_TOK_WEB, TSV_ROOT, _T_TSA_NOW), TSA_BAD_PURPOSE, "tsa: a web server's certificate");
+    assert_eq(_t_tsa(TSV_TOK_SOFT, TSV_ROOT, _T_TSA_NOW), TSA_BAD_PURPOSE, "tsa: timeStamping that is not critical");
+    assert_eq(_t_tsa(TSV_TOK_TWO, TSV_ROOT, _T_TSA_NOW), TSA_BAD_PURPOSE, "tsa: timeStamping beside another use");
+    assert_eq(_t_tsa(TSV_TOK_NOESS, TSV_ROOT, _T_TSA_NOW), TSA_BAD_PURPOSE, "tsa: no signing-certificate attribute");
+    assert_eq(_t_tsa(TSV_TOK_DATA, TSV_ROOT, _T_TSA_NOW), TSA_BAD_PURPOSE,
+      "tsa: a TSTInfo the TSA signed as data, not as a timestamp");
+    assert_eq(_t_tsa(TSV_TOK_NOCERTS, TSV_ROOT, _T_TSA_NOW), TSA_NO_SIGNER_CERT, "tsa: no certificate in the token");
+    assert_eq(_t_tsa(TSV_TOK_SHA1, TSV_ROOT, _T_TSA_NOW), TSA_UNSUPPORTED, "tsa: SHA-1");
+    assert_eq(_t_tsa(TSV_TOK_TWOSIG, TSV_ROOT, _T_TSA_NOW), TSA_UNSUPPORTED, "tsa: two signers");
+    assert_eq(_t_tsa(TSV_TOK_DETACHED, TSV_ROOT, _T_TSA_NOW), TSA_UNSUPPORTED, "tsa: content left out");
+    # Right after a good token, whose fields are still on the stack: a walk that
+    # failed must not be judged by what the last one left there.
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT, _T_TSA_NOW), TSA_VALID, "tsa: (control) a good token first");
+    assert_eq(_t_tsa(TSV_TOK_JUNK, TSV_ROOT, _T_TSA_NOW), TSA_NOT_BOUND, "tsa: well signed, and not a TSTInfo");
+}
+
+fn test_tsa_verify_dates() {
+    assert_eq(_t_tsa(TSV_TOK_OLD, TSV_ROOT, _T_TSA_NOW), TSA_UNTRUSTED, "tsa: an expired certificate, now");
+    assert_eq(_t_tsa(TSV_TOK_OLD, TSV_ROOT, TSA_AT_TOKEN_TIME), TSA_VALID, "tsa: and at the time it signed");
+    assert_eq(_t_tsa(TSV_TOK_OLD, TSV_ROOT, 1592222400), TSA_VALID, "tsa: (control) that time, given by hand");
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT, 1592222400), TSA_UNTRUSTED, "tsa: before the certificate began");
+    # sigil reads 0 as "skip the dates", so 0 must never reach it.
+    assert_eq(_t_tsa(TSV_TOK_OLD, TSV_ROOT, 0), TSA_BAD_TIME, "tsa: no time is refused, not skipped");
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT, 0), TSA_BAD_TIME, "tsa: for a good token too");
+    assert_eq(_t_tsa(TSV_TOK_GOOD, TSV_ROOT, -2), TSA_BAD_TIME, "tsa: nor is any other negative");
+    assert_eq(_tsa_unix("20261222052126Z"), 1797916886, "tsa: a GeneralizedTime as Unix seconds");
+    assert_eq(_tsa_unix("19700101000000Z"), 0, "tsa: the epoch");
+}
+
+fn test_tsa_verify_inputs() {
+    var a = _t_tsa_att(TSF_HASH_A, str_from(TSV_TOK_GOOD));
+    var good = str_from(TSF_HASH_A);
+    var rh = str_from(TSV_ROOT);
+    var root = hex_decode_str(rh);
+    var rn = str_len(rh) / 2;
+    assert_eq(ts_attestation_verify_tsa(0, good, root, rn, _T_TSA_NOW), TSA_NOT_BOUND, "tsa: a null attestation");
+    assert_eq(ts_attestation_verify_tsa(a, 0, root, rn, _T_TSA_NOW), TSA_NOT_BOUND, "tsa: a null hash");
+    assert_eq(ts_attestation_verify_tsa(a, good, 0, 0, _T_TSA_NOW), TSA_UNTRUSTED, "tsa: no root");
+    assert_eq(ts_attestation_verify_tsa(a, good, root, rn - 1, _T_TSA_NOW), TSA_UNTRUSTED, "tsa: a root cut short");
+    assert_eq(_t_tsa_run(a, TSF_HASH_B, TSV_ROOT, _T_TSA_NOW), TSA_NOT_BOUND, "tsa: another hash");
+    assert_eq(_t_tsa_run(_t_tsa_att("", str_from(TSV_TOK_GOOD)), TSF_HASH_A, TSV_ROOT, _T_TSA_NOW), TSA_NOT_BOUND,
+      "tsa: an empty record");
+    ts_attestation_set_hash(a, 0);
+    assert_eq(ts_attestation_verify_tsa(a, good, root, rn, _T_TSA_NOW), TSA_NOT_BOUND, "tsa: no record");
+    ts_attestation_set_hash(a, good);
+    # The record agrees with the caller, and the token is for another hash.
+    assert_eq(_t_tsa_run(_t_tsa_att(TSF_HASH_B, str_from(TSV_TOK_GOOD)), TSF_HASH_B, TSV_ROOT, _T_TSA_NOW),
+      TSA_NOT_BOUND, "tsa: a good token filed under another hash");
+    # And the record is wrong while the token is right.
+    assert_eq(_t_tsa_run(_t_tsa_att(TSF_HASH_B, str_from(TSV_TOK_GOOD)), TSF_HASH_A, TSV_ROOT, _T_TSA_NOW),
+      TSA_NOT_BOUND, "tsa: a changed record");
+    assert_eq(_t_tsa_run(_t_tsa_att(TSF_HASH_A, 0), TSF_HASH_A, TSV_ROOT, _T_TSA_NOW), TSA_NOT_BOUND,
+      "tsa: no token");
+    assert_eq(_t_tsa("zz", TSV_ROOT, _T_TSA_NOW), TSA_NOT_BOUND, "tsa: a token that is not hex");
+    assert_eq(_t_tsa("3000", TSV_ROOT, _T_TSA_NOW), TSA_UNSUPPORTED, "tsa: a token that is no message");
+
+    # Nothing kept, on either heap, accepted or refused.
+    var bad = _t_tsa_att(TSF_HASH_A, str_from(TSV_TOK_FORGED));
+    var nothex = _t_tsa_att(TSF_HASH_A, str_from("30zz"));
+    var nomsg = _t_tsa_att(TSF_HASH_A, str_from("3000"));
+    var g0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    var i = 0;
+    while (i < 5) {
+        ts_attestation_verify_tsa(a, good, root, rn, _T_TSA_NOW);
+        ts_attestation_verify_tsa(bad, good, root, rn, _T_TSA_NOW);
+        ts_attestation_verify_tsa(nothex, good, root, rn, _T_TSA_NOW);
+        ts_attestation_verify_tsa(nomsg, good, root, rn, _T_TSA_NOW);
+        i += 1;
+    }
+    assert_eq(_t_fl_live_end(n0), 0, "tsa: keeps no freelist block");
+    assert_eq(alloc_used() - g0, 0, "tsa: keeps no global heap");
+}
+
+# Change one byte at a time across a whole signed token. Some bytes are outside the
+# signature (the digestAlgorithms list, say), so a verdict of VALID is not itself
+# wrong; a VALID whose TSTInfo differs from the original would be.
+fn test_tsa_verify_byte_sweep() {
+    var h = str_from(TSV_TOK_GOOD);
+    var n = str_len(h) / 2;
+    var want = ts_token_info_parse(h);
+    var i = 0;
+    var tried = 0;
+    var valid = 0;
+    var changed = 0;
+    while (i < n) {
+        var d = hex_decode_str(h);
+        store8(d + i, load8(d + i) ^ 0x55);
+        var e = hex_encode_str(d, n);
+        tried += 1;
+        if (_t_tsa_run(_t_tsa_att(TSF_HASH_A, e), TSF_HASH_A, TSV_ROOT, _T_TSA_NOW) == TSA_VALID) {
+            valid += 1;
+            var got = ts_token_info_parse(e);
+            if (got != 0) {
+                if (str_eq(ts_token_info_gen_time(got), ts_token_info_gen_time(want)) == 0) { changed += 1; }
+                if (str_eq(ts_token_info_nonce(got), ts_token_info_nonce(want)) == 0) { changed += 1; }
+            }
+        }
+        i += 3;
+    }
+    assert(tried > 300, "tsa sweep: (precondition) the token was covered");
+    assert_eq(changed, 0, "tsa sweep: no accepted token says anything else");
+    assert(valid * 20 < tried, "tsa sweep: nearly every change is refused");
+}
+#endif
+
+# ================================================================
 # TPM-sealed anchor tests (2.5.0) — opt-in via -D LIBRO_TPM
 # ================================================================
 # These tests cover API correctness, not environmental functionality:
@@ -6124,6 +6337,15 @@ fn main() {
     test_layout_pv();
     #ifdef LIBRO_TPM
     test_layout_tpm_anchor();
+    #endif
+    #ifdef LIBRO_TSA
+    test_group("TSA signatures (LIBRO_TSA)");
+    test_tsa_verify_accepts();
+    test_tsa_verify_refuses_forgeries();
+    test_tsa_verify_refuses_wrong_signers();
+    test_tsa_verify_dates();
+    test_tsa_verify_inputs();
+    test_tsa_verify_byte_sweep();
     #endif
 
     test_group("Integrity proof");

@@ -366,6 +366,25 @@ jobs:
           echo "PASS: LIBRO_TPM build + tests"
           cyrius deps   # restore default (thin, tpm-free) resolution for later steps
 
+      - name: TSA-opt-in build + test (LIBRO_TSA)
+        # 2.13.0 ships src/tsa_verify.cyr behind -D LIBRO_TSA, with sigil's CMS,
+        # X.509 and RSA modules behind the `tsa` feature ([deps.sigil_tsa]).
+        # Built alone, then with tpm: the two optional deps pin different sigil
+        # tags from [deps.sigil], so the combination is its own check.
+        run: |
+          cyrius deps --features tsa
+          CYRIUS_DCE=1 cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa
+          cyrius deps --features tsa,tpm
+          CYRIUS_DCE=1 cyrius build --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM src/main.cyr build/libro_all
+          for b in libro_tsa libro_all; do
+            ./build/$b > /tmp/${b}_test_out 2>&1 || true
+            tr -d '\0' < /tmp/${b}_test_out | tail -3
+            grep -q "TSA signatures" /tmp/${b}_test_out || { echo "FAIL: $b has no TSA tests in it"; exit 1; }
+            grep -q " 0 failed" /tmp/${b}_test_out || { echo "FAIL: $b did not report 0 failed"; exit 1; }
+          done
+          echo "PASS: LIBRO_TSA builds + tests"
+          cyrius deps   # restore default resolution for later steps
+
       - name: Fuzz
         run: |
           for f in fuzz/*.fcyr; do

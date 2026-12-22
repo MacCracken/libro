@@ -1,0 +1,126 @@
+# tsa_verify.cyr: did a trusted TSA sign this timestamp token? (2.13.0)
+#
+# Opt-in: src/main.cyr includes this module only under `-D LIBRO_TSA`, and the
+# CMS, X.509 and RSA code it calls comes from the optional `sigil_tsa` dep, which
+# only the `tsa` feature activates. A default build links none of it.
+#
+# timestamping.cyr checks what a token SAYS: this hash, this algorithm, this
+# nonce. Anyone can write such a token. This checks WHO said it: the token's
+# signature, the signer's certificate, and a path from it to a root the caller
+# trusts. Together they answer "a TSA under this root saw this hash at this time".
+#
+# What it does not do:
+#   - revocation. A TSA certificate revoked for key compromise still verifies.
+#   - fetch or choose roots. The caller passes one, in DER, and trusts it.
+#   - vouch for the TSA's clock.
+#
+# Uses about 56 KB of stack, so a thread that calls it needs that much. Keeps
+# nothing on either heap.
+
+# As AnchorVerify: 0 is valid, and anything else is a reason it is not.
+enum TsaVerify {
+    TSA_VALID          = 0;
+    TSA_NOT_BOUND      = 1;    # the attestation or its token is not for this hash
+    TSA_BAD_TIME       = 2;    # `at_unix` is neither a time nor TSA_AT_TOKEN_TIME
+    TSA_UNSUPPORTED    = 3;    # not a message sigil reads: SHA-1, several signers, ...
+    TSA_NO_SIGNER_CERT = 4;    # the token does not carry the signer's certificate
+    TSA_BAD_SIGNATURE  = 5;    # the content or the signature was changed
+    TSA_BAD_PURPOSE    = 6;    # signed, but not by a certificate for timestamping alone
+    TSA_UNTRUSTED      = 7;    # no path to the root whose certificates are valid then
+}
+
+# For `at_unix`: judge the certificates at the time the token itself gives.
+var TSA_AT_TOKEN_TIME = -1;
+
+# Unix seconds of the GeneralizedTime at `v`, which _ts_time_ok has accepted.
+fn _tsa_unix(v) {
+    var days = _days_from_civil(_parse_digits(v, 4), _parse_digits(v + 4, 2), _parse_digits(v + 6, 2));
+    return days * 86400 + _parse_digits(v + 8, 2) * 3600 + _parse_digits(v + 10, 2) * 60 + _parse_digits(v + 12, 2);
+}
+
+# sigil's reason as a TsaVerify code. Called only for a message that did not
+# verify, so nothing here maps to TSA_VALID.
+fn _tsa_reason(why) {
+    if (why == CMS_VERR_SIGNER_CERT) {
+        sakshi_error("tsa: the token carries no certificate for its signer", 52);
+        return TSA_NO_SIGNER_CERT;
+    }
+    if (why == CMS_VERR_PURPOSE) {
+        sakshi_error("tsa: the signer's certificate is not for timestamping alone", 59);
+        return TSA_BAD_PURPOSE;
+    }
+    if (why == CMS_VERR_TRUST) {
+        sakshi_error("tsa: no valid certificate path to the trusted root", 50);
+        return TSA_UNTRUSTED;
+    }
+    sakshi_error("tsa: the token's signature does not verify", 42);
+    return TSA_BAD_SIGNATURE;
+}
+
+# Did a TSA under the root certificate `root_der` (DER, `root_len` bytes) sign the
+# token of attestation `a`, for `hash`? Returns a TsaVerify code, TSA_VALID (0)
+# when it did. The reason for anything else is logged.
+#
+# `at_unix` is when the certificates must be valid:
+#   get_epoch_secs()    now. The strict answer, and the one for a fresh token.
+#   TSA_AT_TOKEN_TIME   the token's own time, for an archived token whose TSA
+#                       certificate has expired since. It trusts that the TSA's key
+#                       was not stolen after it expired: a thief can write any time.
+# 0 and other negatives are TSA_BAD_TIME: sigil reads 0 as "skip the dates".
+#
+# The token must carry the TSA's certificates, as one asked for with certReq does
+# (ts_request_new's default).
+#
+# ⚠ The hash and the time are read from the bytes the signature covers, as sigil
+# located them, never from a second walk of the token: two readers of one token are
+# two chances to disagree about what was signed. The nonce is not checked again;
+# ts_attestation_for_request does that when the response arrives.
+fn ts_attestation_verify_tsa(a, hash, root_der, root_len, at_unix) {
+    if (a == 0 || hash == 0) { return TSA_NOT_BOUND; }
+    var recorded = ts_attestation_hash(a);
+    if (recorded == 0) { return TSA_NOT_BOUND; }
+    if (constant_time_eq_str(recorded, hash) == 0) {
+        sakshi_error("tsa: the attestation is for another hash", 40);
+        return TSA_NOT_BOUND;
+    }
+    var token = ts_attestation_token(a);
+    var der = _ts_decode_token(token);
+    if (der == 0) { return TSA_NOT_BOUND; }
+    var m = cms_alloc();
+    var r = TSA_UNSUPPORTED;
+    if (m != 0) {
+        r = _tsa_check(m, der, str_len(token) / 2, hash, ts_attestation_algorithm(a), root_der, root_len, at_unix);
+        fl_free(m);
+    }
+    fl_free(der);
+    return r;
+}
+
+fn _tsa_check(m, der, der_len, hash, algorithm, root_der, root_len, at_unix) {
+    if (cms_parse(der, der_len, m) != 1) {
+        sakshi_error("tsa: not a signed message sigil reads", 37);
+        return TSA_UNSUPPORTED;
+    }
+    var content = cms_content_ptr(m);
+    if (content == 0) { return TSA_UNSUPPORTED; }
+    var tb[64];
+    if (_ts_walk_content(content, content + cms_content_len(m), &tb) == 0) {
+        sakshi_error("tsa: the signed content is not a TSTInfo", 40);
+        return TSA_NOT_BOUND;
+    }
+    if (_ts_tst_binds(&tb, hash, algorithm, 0) == 0) { return TSA_NOT_BOUND; }
+
+    var at = at_unix;
+    if (at == TSA_AT_TOKEN_TIME) { at = _tsa_unix(_tst_time(&tb)); }
+    # ⚠ The one gate before sigil, which reads 0 as "do not check the dates".
+    # Refuses 0, any other negative, and a token from before 1970.
+    if (at < 1) {
+        sakshi_error("tsa: no time to judge the certificates at", 41);
+        return TSA_BAD_TIME;
+    }
+    var why = 0;
+    if (cms_verify(m, 0, 0, 0, 0, root_der, root_len, at, CMS_PURPOSE_TIMESTAMPING, &why) != 1) {
+        return _tsa_reason(why);
+    }
+    return TSA_VALID;
+}

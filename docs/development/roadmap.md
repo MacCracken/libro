@@ -4,12 +4,12 @@ Forward work only. Release detail lives in
 [CHANGELOG.md](../../CHANGELOG.md); doc currency lives in
 [`doc-health.md`](../doc-health.md).
 
-**Current release: 2.12.0** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
+**Current release: 2.13.0** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
 
 Every open item has a target version:
 
 - **2.11.x patches**: documentation, test hygiene and dependency tracking. No API change.
-- **2.13.0 – 2.17.0**: one theme per minor.
+- **2.14.0 – 2.18.0**: one theme per minor.
 - **2.x.x**: items blocked upstream. Each names its unblocker.
 
 The items were collected from this file, the four audit reports, the CHANGELOG's deferrals
@@ -40,7 +40,7 @@ Patch releases as upstream lands.
   CHANGELOG). 1.16.1–1.16.6 do not change it (2.11.1's A/B: −1.2% / −2.0%, ranges
   overlapping). The fix is on patra's roadmap.
 
-## 2.13.0 — Allocation
+## 2.14.0 — Allocation
 
 - [ ] **A reusable scratch arena for the canonical hasher.** `alloc()` is the bump
   allocator and is never reclaimed, so hashing cost is paid again on every verify of
@@ -70,7 +70,7 @@ Patch releases as upstream lands.
   without copying, which covers verifying at open. patra 1.16.0 changed `LIMIT 0` to return
   no rows, so the zero-limit case needs a test.
 
-## 2.14.0 — Query
+## 2.15.0 — Query
 
 - [ ] **RFC 6901 JSON Pointer queries** (`/entries/0/hash` etc.). Unblocked: `lib/bayan.cyr`
   exports `bayan_json_v_pointer` / `bayan_json_v_pointer_cstr`. Prefer the `bayan_*`
@@ -81,7 +81,7 @@ Patch releases as upstream lands.
   parseable string form would serve CLI tools and config-driven retention policies.
   JSON Pointers (above) are the substrate.
 
-## 2.15.0 — Storage and archival
+## 2.16.0 — Storage and archival
 
 - [ ] **An explicit compaction tool**, driving `chain_apply_retention` and `chain_export`
   together for offline archival.
@@ -89,7 +89,7 @@ Patch releases as upstream lands.
   per query shape (`patrastore_create_source_index`). A generic model would support
   consumer-defined indexes. patra's STR indexes (1.7+) are the building block.
 
-## 2.16.0 — TPM anchors
+## 2.17.0 — TPM anchors
 
 All of these are from `guides/tpm-anchors.md` and the threat model. They need
 `-D LIBRO_TPM` and the `tpm` feature.
@@ -106,7 +106,7 @@ All of these are from `guides/tpm-anchors.md` and the threat model. They need
 - [ ] **A real-TPM CI runner.** CI covers the API contract under "no TPM device" only; a
   `LIBRO_TPM` build on a TPM-equipped runner would cover the seal/unseal round trip.
 
-## 2.17.0 — Canonical form, version 2
+## 2.18.0 — Canonical form, version 2
 
 Both items change the hash preimage, so they ship together, and the discriminator ships
 first. Through 2.8.12 every preimage change broke every existing chain at once (2.8.11 and
@@ -134,13 +134,13 @@ first. Through 2.8.12 every preimage change broke every existing chain at once (
   whole result set, 2,560 B a row, for the length of the walk: 253 MB peak at 100,000
   entries. **Unblocker: patra**, a row cursor (or `OFFSET` with an ordered key). The
   ranged read above needs the same.
-- [ ] **RFC 3161 TSA signature verification**: the CMS/PKCS#7 half of the 2.8.11 audit
-  finding. **Unblocker: sigil, landed in 3.14.3**, which ships a public `cms_verify` and
-  names libro as its consumer: beside `dist/sigil-mldsa.cyr`, the source modules `sha384`,
-  `bignum`, `ecdsa_p384`, `ec_ct`, `ecdsa_p256`, `x509`, `rsa` and `cms`, about 200 KB.
-  Not yet placed in a minor. 2.12.0 did the other half: the token must name the attested
-  hash and echo the nonce, but anyone can still write such a token. The x509/RSA path is what made `build/libro`
-  ~14 MB at 2.8.0 (quirk #9), so this belongs behind an opt-in feature, like `tpm`.
+- [ ] **TSAs that sign with ECDSA over SHA-512.** `ts_attestation_verify_tsa` (2.13.0)
+  answers `TSA_UNSUPPORTED` for them: sigil's `cms_verify` takes ECDSA with SHA-256 and
+  SHA-384 only. FreeTSA is one (checked 2026-12-21). **Unblocker: sigil.**
+- [ ] **`[deps.sigil_tsa]` past 3.14.8.** From 3.14.9 sigil's `x509.cyr` and `cms.cyr` include
+  `src/log.cyr`, a path a consumer does not have. Nothing is missing at 3.14.8: 3.14.9 added
+  reasons to the log and changed no answer. **Unblocker: sigil**, the same `log.cyr` guard as
+  the TPM pin.
 - [ ] **FIPS 140-3.** sigil is not a validated module (standards-mapping :164-176,
   POA&M). **Unblocker: sigil.**
 - [ ] **JSON streaming for very large proofs.** `proof_to_json` builds in memory. The 6.7.9
