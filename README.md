@@ -51,7 +51,7 @@ Consumers:
 - **Ed25519 signatures** — per-entry signing via sigil, key rotation via `key_id`
 - **Integrity proofs** — signed tree heads, inclusion/consistency proofs, anchor bundles; JSON export via `proof_to_json`
 - **Witness anchoring** — self-hashing anchors with meta-chain support
-- **RFC 3161 timestamping** — hand-rolled DER encode/decode for trusted timestamps
+- **RFC 3161 timestamping** — hand-rolled DER encode/decode; a response is refused unless its token names the attested hash and echoes the request's nonce (the TSA's signature is not checked)
 - **Streaming** — MQTT-style pub/sub with wildcard topic matching (`*`, `#`)
 - **Kernel audit** — AGNOS `/proc/agnos/audit` integration
 - **Structured tracing** — sakshi instrumentation on all key operations
@@ -59,8 +59,8 @@ Consumers:
 ## Coverage
 
 - **373 inline tests** across unit / integration / layout-invariant / gap coverage
-- **37 benchmarks** across three bench binaries (`libro_core` 20 + `libro_io` 14 + `libro_proof` 3)
-- **13 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, proof_from_json, patrastore_streamed)
+- **38 benchmarks** across three bench binaries (`libro_core` 21 + `libro_io` 14 + `libro_proof` 3)
+- **14 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, proof_from_json, patrastore_streamed, ts_response)
 - **CI history** — each run emits bench rows to `bench-history.csv` tagged with commit SHA, retained as a workflow artifact
 
 ## Quick Start
@@ -72,7 +72,7 @@ cyriusup install "$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/.*"([
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests (959 assertions default / 971 with -D LIBRO_TPM, 0 failures expected)
+# Run tests (1096 assertions default / 1108 with -D LIBRO_TPM, 0 failures expected)
 ./build/libro
 
 # Run benchmarks
@@ -80,7 +80,7 @@ CYRIUS_DCE=1 cyrius build benches/libro_core.bcyr  build/libro_bench_core  && ./
 CYRIUS_DCE=1 cyrius build benches/libro_io.bcyr    build/libro_bench_io    && ./build/libro_bench_io
 CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./build/libro_bench_proof
 
-# Run fuzz (13 targets, no-crash assertions, ~10 s)
+# Run fuzz (14 targets, no-crash assertions, ~10 s)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && timeout 30 ./build/fuzz_libro
 ```
 
@@ -134,7 +134,7 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 | `merkle`         | `MerkleTree`, `MerkleProof`, `ConsistencyProof` — RFC 9162 + inclusion proofs |
 | `signing`        | Ed25519 signing via sigil, key generation, entry signatures, `key_id` rotation |
 | `anchoring`      | `WitnessAnchor` — self-hashing snapshots, anchor meta-chain |
-| `timestamping`   | RFC 3161 DER encode/decode, timestamp requests / responses / attestations |
+| `timestamping`   | RFC 3161 DER encode/decode, timestamp requests / responses / attestations, TSTInfo parsing and binding |
 | `proof`          | `IntegrityProof` — signed tree heads, inclusion/consistency proofs, anchor bundles |
 | `kernel_audit`   | AGNOS `/proc/agnos/audit` read interface |
 | `file_store`     | Append-only JSON Lines backend with flock, streaming verify |
@@ -146,13 +146,13 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 ## Project structure
 
 ```
-src/main.cyr             Entry point + 959/971 inline tests (default / LIBRO_TPM)
+src/main.cyr             Entry point + 1096/1108 inline tests (default / LIBRO_TPM)
 src/*.cyr                21 library modules + src/tpm_anchor.cyr (opt-in via -D LIBRO_TPM)
 benches/libro_core.bcyr  18 core benchmarks (sha256/chain/merkle/sign/PQ/hybrid)
 benches/libro_io.bcyr    12 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
 benches/libro_proof.bcyr  3 proof-path benchmarks (unsigned + signed + to_json)
 benches/bench_history.cyr Opt-in CSV history emitter (LIBRO_BENCH_HISTORY env var)
-fuzz/fuzz_libro.fcyr    1 harness, 13 fuzz targets
+fuzz/fuzz_libro.fcyr    1 harness, 14 fuzz targets
 dist/libro.cyr          Consumer distribution artifact (cyrius distlib, committed)
 lib/                    Vendored stdlib copies + sigil + patra bundles
 scripts/version-bump.sh Syncs VERSION + cyrius.cyml version field

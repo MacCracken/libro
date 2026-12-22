@@ -50,6 +50,8 @@ include "src/merkle.cyr"
 include "src/signing.cyr"
 include "src/anchoring.cyr"
 include "src/proof.cyr"
+include "src/timestamping.cyr"
+include "tests/ts_tokens.cyr"
 
 include "benches/bench_history.cyr"
 
@@ -228,6 +230,16 @@ fn bench_proof_unsigned(ignored) {
     return 0;
 }
 
+# 2.12.0: binding a stored token to its hash: decode the hex, walk the CMS
+# structure to TSTInfo, compare. The token carries the TSA certificate.
+var _b_ts_att = 0;
+var _b_ts_hash = 0;
+
+fn bench_ts_verify_hash(ignored) {
+    ts_attestation_verify_hash(_b_ts_att, _b_ts_hash);
+    return 0;
+}
+
 fn bench_hex_encode(ignored) {
     var digest = alloc(32);
     sha256("benchdata", 9, digest);
@@ -376,6 +388,14 @@ fn main() {
     var b13 = bench_new("hex_encode_32b");
     bench_run(b13, &bench_hex_encode, 10000);
     vec_push(benches, b13);
+
+    var tsh = str_from(TSF_RESP_CERTS);
+    _b_ts_hash = str_from(TSF_HASH_A);
+    _b_ts_att = ts_attestation_new(_b_ts_hash, TS_ENTRY_HASH, TS_SHA256,
+        ts_response_from_der(hex_decode_str(tsh), str_len(tsh) / 2));
+    var b14 = bench_new("ts_verify_hash");
+    bench_run(b14, &bench_ts_verify_hash, 10000);
+    vec_push(benches, b14);
 
     println("");
     bench_report_all(benches);

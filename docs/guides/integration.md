@@ -128,6 +128,42 @@ stream_publish(stream, e);
 # security_sub and all_sub receive it; daimon_sub does not
 ```
 
+## RFC 3161 Timestamps: `ts_attestation_for_request` (2.12.0)
+
+libro builds the request and checks the response; sending it to a TSA
+(HTTP POST, `Content-Type: application/timestamp-query`) is the
+consumer's.
+
+```cyrius
+var tree = merkle_build(chain_entries(audit));
+var req = ts_request_new(merkle_tree_root(tree));    # SHA-256
+if (ts_request_generate_nonce(req) == 0) {
+    # no random bytes: do not send
+}
+var der = ts_request_to_der(req);                    # a Str: bytes and length
+# ... POST der, read the reply into body / body_len ...
+
+var resp = ts_response_from_der(body, body_len);
+var att = ts_attestation_for_request(req, TS_MERKLE_ROOT, resp);
+if (att == 0) {
+    # not granted, for another hash, or a replay
+}
+
+# The TSA's time. ts_attestation_created_at is libro's own clock.
+var info = ts_token_info_parse(ts_attestation_token(att));
+str_println(ts_token_info_gen_time(info));           # 2026-12-22T05:21:26Z
+```
+
+Use `ts_attestation_for_request`, not `ts_attestation_new`, whenever the
+request is at hand: only it can check the nonce. Both refuse a response
+whose token names another hash.
+
+⚠ **libro does not check the TSA's signature.** Anyone can write a token
+that names your hash. For evidence, keep the token
+(`ts_attestation_token`, hex DER) and verify it against the TSA's
+certificate chain, for example with
+`openssl ts -verify -digest <hash> -token_in -in token.der -CAfile tsa-ca.pem`.
+
 ## Portable Chain Snapshot — `chain_export` / `chain_import`
 
 ```cyrius
@@ -153,7 +189,9 @@ var verify_err = chain_verify(restored);
 # ⚠ chain_import itself returns 0 for a missing or invalid header (since
 # 2.8.11 it actually honours that contract — before, a headerless JSONL
 # imported minus its genesis entry and still looked valid). Check it:
-if (restored == 0) { /* not a libro chain export */ }
+if (restored == 0) {
+    # not a libro chain export
+}
 
 # Overflow archives (from capacity-capped rotation) are NOT part of
 # the snapshot — drive a FileStore or PatraStore directly if you
@@ -185,7 +223,9 @@ Same for `patrastore_load_and_verify` and `entry_new_validated`:
 
 ```cyrius
 var e = entry_new_validated(SEV_INFO, source, action, details, prev);
-if (libro_is_error(e) == 1) { /* field too long — error_code(e) says which */ }
+if (libro_is_error(e) == 1) {
+    # field too long — error_code(e) says which
+}
 ```
 
 ⚠ **Count-returning APIs are different.** `filestore_verify_streamed`,
@@ -196,8 +236,12 @@ legitimate success for an empty log. Use `libro_is_error(r) == 0`, never
 
 ```cyrius
 var n = filestore_verify_streamed(fs, 8);
-if (libro_is_error(n) == 1) { /* I/O failure, or a record over 64KB */ }
-else { /* n entries verified; n may legitimately be 0 */ }
+if (libro_is_error(n) == 1) {
+    # I/O failure, or a record over 64KB
+}
+else {
+    # n entries verified; n may legitimately be 0
+}
 ```
 
 `libro_is_error` is safe to call on any of these — it rejects small integers
@@ -542,7 +586,9 @@ var chain = chain_new_streaming();
 
 # Per request, under the caller's own lock (libro takes none):
 var e = chain_append_a(req_arena, chain, SEV_INFO, source, action, details);
-if (e == 0) { /* the arena refused the block; the chain is unchanged */ }
+if (e == 0) {
+    # the arena refused the block; the chain is unchanged
+}
 var rc = patrastore_append(store, e);       # allocates nothing
 if (rc != PATRA_OK) {
     # The store did not take e: put the head back on its predecessor, so
@@ -573,7 +619,9 @@ fn on_entry(ctx, e, i) {
     return 0;                     # non-zero stops the walk
 }
 var n = patrastore_each(store, &on_entry, my_ctx);
-if (libro_is_error(n) == 1) { /* the store could not be read */ }
+if (libro_is_error(n) == 1) {
+    # the store could not be read
+}
 ```
 
 Neither keeps anything once it returns. At 100,000 entries a load-and-verify
@@ -607,7 +655,9 @@ store64(&attr,
   | LANDLOCK_ACCESS_FS_READ_DIR
   | LANDLOCK_ACCESS_FS_MAKE_REG);
 var ruleset_fd = sys_landlock_create_ruleset(&attr, 8, 0);
-if (ruleset_fd < 0) { /* kernel < 5.13 or syscall blocked */ }
+if (ruleset_fd < 0) {
+    # kernel < 5.13 or syscall blocked
+}
 
 # Allow read+write+create only beneath /var/lib/audit/.
 var path_fd = sys_open("/var/lib/audit", O_PATH | O_CLOEXEC, 0);

@@ -23,7 +23,8 @@ libro (Cyrius library, single-file compilation)
 ├── signing        — Polymorphic signing dispatch: Ed25519 / ML-DSA-65 / hybrid
 │                    via sigil; getrandom + secret-var entropy gathering
 ├── anchoring      — WitnessAnchor: self-hashing snapshots, anchor meta-chain
-├── timestamping   — RFC 3161 DER encoding/decoding, timestamp attestations
+├── timestamping   — RFC 3161 DER encoding/decoding, timestamp attestations bound to
+│                    the token's messageImprint and nonce (2.12.0)
 ├── proof          — IntegrityProof: signed tree heads, inclusion/consistency bundles
 ├── kernel_audit   — AGNOS /proc/agnos/audit interface
 ├── file_store     — Append-only JSON Lines backend with flock, streaming verify

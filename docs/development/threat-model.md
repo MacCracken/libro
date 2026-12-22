@@ -1,6 +1,6 @@
 # Libro Threat Model
 
-**Last updated:** 2026-12-21 (libro 2.11.4)
+**Last updated:** 2026-12-21 (libro 2.12.0)
 **Status:** Living document — updated on material change to trust
 boundaries or defended classes.
 
@@ -91,7 +91,7 @@ rowhammer; the future federated / multi-node deployment modes.
 | Chain integrity              | SHA-256 hash-linkage, `verify_chain`, `chain_verify`|
 | Entry authenticity           | Polymorphic per-entry sigs: Ed25519 / ML-DSA-65 / hybrid (2.2 / 2.3) |
 | Chain-head authenticity      | Signed Tree Head (STH) in `IntegrityProof`; signature over `tree_head_digest(root, tree_size, timestamp, algorithm)` (2.8.12) |
-| Timestamp evidence (limited) | RFC 3161 response in `ts_attestation`: DER shape, granted PKIStatus and token presence checked; the token's TSA signature and hash binding are **not** verified (T17) |
+| Timestamp evidence (limited) | RFC 3161 response in `ts_attestation`: DER shape, granted PKIStatus, the token's hash and (with the request) its nonce checked (2.12.0); the TSA's signature is **not** verified (T17) |
 | Signing key secrecy          | `secret var` stack window during keygen (2.1.1); heap-resident sk cleared via alg-aware `signing_key_zeroize` (2.2/2.3 cover both slots) |
 | Cross-chain consistency      | Witness anchoring (`WitnessAnchor` meta-chain)      |
 | Anchor authenticity (opt-in) | TPM-sealed self-hash under PCR policy (2.5.0, `-D LIBRO_TPM`) |
@@ -210,14 +210,15 @@ Two later classes in the same family are covered separately: T15
 file, or truncated input to crash or hang the parser / verifier.
 
 **Mitigation:**
-- Fuzz harness (`fuzz/fuzz_libro.fcyr`, 13 targets)
+- Fuzz harness (`fuzz/fuzz_libro.fcyr`, 14 targets)
   asserts no-crash on random inputs across `sha256`, `hex_decode`,
   `der_parse`, `entry_create`, `chain_ops`, `sig_verify`,
   `json_parse`, `topic_match`, `chain_import`,
   `filestore_verify_streamed`, `canonical_json_hash`,
   `proof_from_json` and, since 2.11.4, `patrastore_streamed` (stores
   of random cells through `patrastore_verify_streamed` and
-  `patrastore_each`).
+  `patrastore_each`), and since 2.12.0 `ts_response` (damaged RFC 3161
+  responses, which must never attest another hash).
 - `filestore_verify_streamed` uses a bounded 64KB buffer per chunk
   — unbounded-memory DoS is not possible.
 - Lines > 64KB return an explicit error rather than continuing.
@@ -504,35 +505,43 @@ that verifies proofs outside `proof_verify_signed` /
 `docs/audit/2026-08-22-audit.md` (3, 4, 5) and
 `docs/audit/2026-08-22-audit-2.md` (3, 4).
 
-### T17 — Unverified RFC 3161 token (PARTIAL — token not verified)
+### T17 — RFC 3161 token (PARTIAL — bound to the hash, not authenticated)
 
 **Attack:** Attacker presents a timestamp attestation as evidence
 that a hash (a Merkle root, say) existed at a given time, using a
 response a trusted TSA never issued for that hash: a genuine granted
-response obtained for a different hash, or a fabricated one.
+response obtained for a different hash, a replayed one, or a
+fabricated one.
 
-**Mitigation (syntactic only):** `ts_response_from_der` checks the
-DER tags of the outer SEQUENCE, the PKIStatusInfo and the status
-INTEGER and rejects an overflowing length; `ts_attestation_new`
-refuses a response that is not granted or carries no token (2.8.11;
-before that, junk whose second byte read as a plausible length could
-parse as granted).
+**Mitigation:**
+- **Another hash's response is refused** (2.12.0). libro walks the
+  token to its TSTInfo and requires `messageImprint` to be the
+  attested hash under the stated algorithm. Every CMS and TSTInfo
+  level on the way must end where its parent says; anything after the
+  last known field is refused. `ts_attestation_verify_hash` repeats
+  the check, so a token swapped after the attestation was made is
+  refused too.
+- **A replayed response is refused** (2.12.0) by
+  `ts_attestation_for_request`, which requires the request's nonce
+  back (RFC 3161 §2.4.2). `ts_attestation_new` has no request and
+  cannot check it.
+- **The request carries its whole nonce** (2.12.0). Through 2.11.4 it
+  carried at most one byte, so even a caller checking the echo itself
+  accepted a replay one time in 256.
+- **DER only** (2.8.11, 2.12.0): tags are checked, indefinite and
+  non-minimal lengths are refused, and a PKIStatus is one byte. A
+  nine-byte status ending in eight zeros used to read as granted.
 
-**Residual:** libro does **not** verify the TSA's CMS signature over
-the token, and does not parse TSTInfo, so it does not confirm that
-the token's `messageImprint` matches the attested hash or that the
-nonce echoes the request. An attestation proves "a syntactically
-valid granted response was obtained", not "a trusted TSA attested to
-THIS hash at THAT time". `ts_attestation_verify_hash` compares the
-hash recorded in the attestation, not anything inside the token, and
-the attestation's `created_at` is libro's local clock. A consumer
-relying on RFC 3161 evidence verifies the stored token itself
-against the TSA's certificate chain. TSTInfo binding (`messageImprint`
-and nonce) is tracked as roadmap 2.12.0; CMS signature verification
-is under roadmap 2.x.x, blocked on sigil, which has no public
-SignedData-verify API. See `ts_attestation_new`'s scope comment in
-`src/timestamping.cyr` and `docs/audit/2026-08-22-audit.md`
-(Finding 15, "Not fixed in 2.8.11").
+**Residual:** libro does **not** verify the TSA's CMS signature.
+Anyone can write a token naming any hash, time and nonce, so an
+attestation proves "this token names this hash", not "a trusted TSA
+attested to it at that time". The time in `ts_token_info` is what the
+token claims; the attestation's `created_at` is libro's local clock. A
+consumer relying on RFC 3161 evidence verifies the stored token
+against the TSA's certificate chain. CMS verification is under roadmap
+2.x.x; sigil 3.14.3 ships the `cms_verify` it needs. See
+`ts_attestation_new`'s scope comment in `src/timestamping.cyr` and
+`docs/audit/2026-08-22-audit.md` (Finding 15).
 
 ## Residual risk summary
 
@@ -548,7 +557,7 @@ SignedData-verify API. See `ts_attestation_new`'s scope comment in
 | Unknown parser bug in import paths | Fuzz-covered        | Ongoing fuzz sweep        |
 | Canonical-form / Merkle preimage   | Mitigated (2.8.11 / 2.8.12) | ADR 0007; preimage version discriminator tracked under roadmap 2.17.0 |
 | Proof binding in consumer code     | Consumer            | `_against` / `merkle_verify_inclusion` verifiers |
-| RFC 3161 token authenticity        | Not verified        | Binding: roadmap 2.12.0; CMS signature: 2.x.x, blocked on sigil |
+| RFC 3161 token authenticity        | Bound to hash and nonce (2.12.0); signature not verified | CMS signature: roadmap 2.x.x |
 
 ## Unsafe code
 
@@ -628,3 +637,6 @@ supply-chain pins refreshed to cyrius 6.7.18, sigil 3.13.15, patra
 2.11.4 (2026-12-21): T6 records the keygen refusal on a failed draw
 and the id draw that never waits; supply-chain pins refreshed to
 cyrius 6.7.24, sigil 3.14.9 (TPM 3.13.15), patra 1.17.3.
+
+2.12.0 (2026-12-21): T17 rewritten for the hash and nonce binding and
+the truncated request nonce it exposed.

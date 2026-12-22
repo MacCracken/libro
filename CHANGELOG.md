@@ -5,6 +5,111 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.12.0] - 2026-12-21
+
+**An RFC 3161 attestation now names the hash it attests.** libro read a TSA's response only far
+enough to see "granted" and that a token was there, so a genuine response for one hash made
+an attestation for any other (the 2.8.11 audit's open finding, roadmap 2.12.0). The token is
+now parsed, and its hash, algorithm and nonce are checked. Building that check showed that
+libro's requests never carried their nonce; that is fixed too. No entry, chain, proof or
+signature format changes.
+
+⚠ **The TSA's signature is still not checked.** Anyone can write a token that names your hash.
+This release refuses the wrong token and the replayed one, not the forged one.
+
+### Fixed: every timestamp request sent at most one byte of its nonce
+
+- `ts_request_to_der` dropped leading zero bytes from the nonce with a loop that jumped to the
+  *last* byte at the first non-zero one. `ts_request_generate_nonce` drew 16 random bytes,
+  and the request carried one: OpenSSL read `8f01a2b3c4d5e6f708192a3b4c5d6e7f` back as
+  `0x7F`. A replayed response matched one time in 256. In the code since at least 1.0.1.
+- **Why nothing caught it.** The tests checked that the nonce was 32 hex characters before
+  encoding and that the request started with `0x30`. Neither looked at the nonce in the
+  request. Requests are now compared with OpenSSL's, byte for byte.
+- The same code wrote a nonce over 30 bytes past a 32-byte heap buffer, and read one that was
+  not hex from address 0. A nonce is now 1 to 32 bytes of hex; anything else makes
+  `ts_request_to_der` return 0. Both needed a caller to set such a nonce.
+- A request over SHA-384 or SHA-512 must carry a hash of that size. Only SHA-256 was checked.
+
+### Changed: `ts_attestation_new` and `ts_attestation_verify_hash` check the token
+
+- **`ts_attestation_new` returns 0 unless the token's `messageImprint` is `hash` under
+  `algorithm`.** The hash must be hex of the algorithm's size. `ts_attestation_for_merkle_root`
+  goes through it. The reason is logged.
+- **`ts_attestation_verify_hash` checks the token as well as the recorded hash**, so an
+  attestation rebuilt from storage with another token answers 0. It keeps nothing: no bump
+  heap, no freelist block.
+- ⚠ A caller that passed a hash the response was not for now gets 0. No first-party repo calls
+  these functions (checked across the sibling checkouts).
+
+### Added
+
+- **`ts_attestation_for_request(req, subject, response)`** takes the hash and algorithm from
+  the request and requires the token to echo its nonce, if it has one (RFC 3161 §2.4.2). Use it
+  whenever the request is at hand; `ts_attestation_new` cannot check a nonce.
+- **`ts_token_info_parse(token_hex)`** reads a stored token: `ts_token_info_hash_alg`, `_hash`,
+  `_serial`, `_gen_time` (the TSA's time, as RFC 3339) and `_nonce`. Until now the only time an
+  attestation offered was `created_at`, libro's own clock.
+- **`ts_hash_len(alg)`**: the digest size, 0 for an unknown algorithm.
+
+### Hardened
+
+- **The token walk skips nothing.** Every field of ContentInfo, SignedData and TSTInfo is read in
+  order, each level must end exactly where its parent says, and there must be a SignerInfo.
+  Data after the last field is refused at each of the seven levels. SHA-1 imprints are refused.
+- **DER lengths only.** An indefinite length read as an empty value, and one over eight bytes
+  wrapped. Those, and lengths written in more bytes than they need, are refused.
+- **A PKIStatus is one byte.** A nine-byte status ending in eight zeros folded to 0, granted.
+- The hash OIDs are literals. They were built on first use behind a flag that was set before the
+  bytes were, so a second thread could read half an OID. `ts_hash_oid` answers 0 for an unknown
+  algorithm; it answered SHA-256's.
+
+### Tests
+
+**959 → 1096 default (+137); 971 → 1108 with `-D LIBRO_TPM`.** Nine new test functions, over
+fixtures in `tests/ts_tokens.cyr`: requests and responses made by OpenSSL 4.1.1, and tokens
+OpenSSL will not make, built by a DER writer outside libro. libro is never tested on its own
+output here.
+
+**Checked against real authorities.** One request, over the SHA-256 of "abc", went to DigiCert,
+Sectigo, GlobalSign, FreeTSA, Certum, Apple and Microsoft. All seven tokens bind to that hash
+and nonce and are refused for another hash. Those responses are not in the repo.
+
+**Mutation-checked: 51 mutations, each failing the suite** (50 by a named assertion; without the
+unknown-algorithm guard the suite faults). The first sweep of 37 left seven alive. The one that
+mattered: with the algorithm check removed, a SHA-384 token attested its own first 32 bytes
+as a SHA-256 hash, and no test noticed.
+
+### Fuzz
+
+`fuzz_ts_response` (14 targets, was 13) changes one to eight bytes of a real response, sometimes
+cuts it short, and requires that it never attests another hash. About a third of the damaged
+responses still parse and reach that check.
+
+### Binary and performance
+
+584,248 B default (+41,768, mostly tests and fixtures). Capacity: `fn_table 3776 / 131072`,
+`identifiers 97221 / 8388608`, `var_table 1540 / 1048576`. One new bench (38, was 37):
+`ts_verify_hash` 5.4 µs for a token with its certificate. The other benches cannot have moved:
+2.11.4's three bench binaries are byte-identical when built against this release's `src/`.
+
+### Docs
+
+- `integration.md` has an RFC 3161 section, compiled and run, with the `openssl ts -verify` command for
+  the signature libro does not check.
+- Nine snippets in that guide used `/* */`, which Cyrius does not parse. They use `#` now.
+- Threat model T17, SECURITY.md and `standards-mapping` describe the new boundary. The roadmap
+  drops 2.12.0.
+- Counts move to 1096 / 1108, 38 benches and 14 fuzz targets.
+
+### Verification
+
+- **Tests:** default 1096 / 0 and `-D LIBRO_TPM` 1108 / 0 (only the documented
+  `_sigil_random_fill` duplicate).
+- **CI:** every step of `ci.yml` but the toolchain install and the bench-history upload, run in
+  fresh clones, passes, the TPM build and dist freshness included.
+- **dist:** `dist/libro.cyr` regenerated (8,567 lines); `dist/libro.deps` is still `hashmap`.
+
 ## [2.11.4] - 2026-12-21
 
 **The three open issues are repaired, and the toolchain moves to cyrius 6.7.24 with sigil

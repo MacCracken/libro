@@ -23,10 +23,10 @@ fold is optional and only appears under `cyrius deps --features tpm`.
 # Build (CYRIUS_DCE=1 matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests — expect "959 passed, 0 failed"
+# Run tests — expect "1096 passed, 0 failed"
 ./build/libro
 
-# Fuzz (13 targets, no-crash asserts)
+# Fuzz (14 targets, no-crash asserts)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
     timeout 30 ./build/fuzz_libro
 

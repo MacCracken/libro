@@ -3,10 +3,10 @@
 ## Running the Full Suite
 
 ```bash
-# Build and run all tests (959 assertions expected, 0 failures)
+# Build and run all tests (1096 assertions expected, 0 failures)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro && ./build/libro
 
-# Fuzz harness (13 targets, no-crash asserts, ~10 s)
+# Fuzz harness (14 targets, no-crash asserts, ~10 s)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
     timeout 30 ./build/fuzz_libro
 
@@ -17,7 +17,7 @@ CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
 # A benign `duplicate fn '_sigil_random_fill'` warning is expected here.
 cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && \
-    ./build/libro_tpm   # 971 assertions: 959 default + 12 TPM-gated
+    ./build/libro_tpm   # 1108 assertions: 1096 default + 12 TPM-gated
 
 # Restore the thin, tpm-free default afterwards — a bare `cyrius deps` does
 # NOT undo the above (it leaves one extra lock entry: 113 vs the honest 112).
@@ -70,7 +70,9 @@ The group list, in declaration order:
 - Signing (ML-DSA-65) — 2.2.0 NIST FIPS 204 entry signing battery
 - Signing (Hybrid Ed25519+ML-DSA-65) — 2.3.0 AND-mode hybrid battery
 - Anchoring (WitnessAnchor + meta-chain)
-- Timestamping (RFC 3161 DER encode/decode)
+- Timestamping (RFC 3161 DER encode/decode, token binding) — against
+  requests and responses OpenSSL made (`tests/ts_tokens.cyr`), never
+  libro's own output
 - Integrity proof (signed tree heads, inclusion/consistency bundles,
   anchor bundles, proof_to_json + 2.6.0 proof_from_json round-trip
   including legacy bare-string path acceptance)
@@ -84,13 +86,13 @@ The group list, in declaration order:
 - Gap coverage (retention / query / CSV / compliance presets / merkle
   16-leaf / stream recv-drain / filestore multi-append)
 
-**Total: 959 assertions default / 971 with `-D LIBRO_TPM`** across
+**Total: 1096 assertions default / 1108 with `-D LIBRO_TPM`** across
 these groups. Count moves with every sprint; the source of truth is
 the output of `./build/libro`, not this document.
 
 ## Benchmarks
 
-Three bench binaries ship 37 benchmarks total. The original core/io
+Three bench binaries ship 38 benchmarks total. The original core/io
 split landed in 1.2.0 because cc5 5.4.2's 16384 fixup-table cap
 couldn't hold a single combined binary after the 2.0 canonical-JSON
 walker landed. cyrius 6.2.0 made that table grow on demand; the split
@@ -98,9 +100,10 @@ stays. A third binary (`libro_proof.bcyr`) was added for
 proof-path benches. The 2.2 / 2.3 / 2.4 cycle added rows for PQ /
 hybrid signing + PatraStore perf knobs; 2.7.2 added `proof_to_json_25`
 once cyrius 6.1.23 cleared the long-standing bench-context hijack.
-2.11.4 added the streaming-append pair and the PatraStore verify pair.
+2.11.4 added the streaming-append pair and the PatraStore verify pair;
+2.12.0 added `ts_verify_hash`.
 
-### libro_core (20 benchmarks)
+### libro_core (21 benchmarks)
 
 | Benchmark | Iterations | Target |
 |-----------|------------|--------|
@@ -124,6 +127,7 @@ once cyrius 6.1.23 cleared the long-standing bench-context hijack.
 | `query_filter_100` | 1000 | `chain_query` over 100 entries |
 | `proof_unsigned_100` | 10 | unsigned integrity-proof build |
 | `hex_encode_32b` | 10000 | 32-byte hex encode |
+| `ts_verify_hash` | 10000 | `ts_attestation_verify_hash` over an OpenSSL token with its certificate (2.12.0) |
 
 **The ML-DSA and hybrid rows sign one fixed (key, message) pair (2.11.2).**
 sigil's ML-DSA-65 signs deterministically, and its rejection loop runs a
@@ -194,7 +198,7 @@ across PRs/releases without any local-machine dependency.
 
 ## Fuzz Harness
 
-Single binary (`fuzz/fuzz_libro.fcyr`), 13 targets. All targets assert
+Single binary (`fuzz/fuzz_libro.fcyr`), 14 targets. All targets assert
 no-crash on random input; a target that returns normally is a pass.
 
 | Target | Input shape | Target surface |
@@ -212,6 +216,7 @@ no-crash on random input; a target that returns normally is a pass.
 | `fuzz_canonical_json_hash` | random `details` payloads | 2.0 nested byte-walker in `entry_compute_hash` |
 | `fuzz_proof_from_json` | random bytes | 2.0.6 proof-JSON byte-walker in `proof_from_json` |
 | `fuzz_patrastore_streamed` | stores of 1–8 rows of random bound cells | `patrastore_verify_streamed` + `patrastore_each` (2.11.4); junk must never verify |
+| `fuzz_ts_response` | an OpenSSL response with 1–8 bytes changed, sometimes cut short | `ts_response_from_der` + `ts_token_info_parse` + `ts_attestation_new` (2.12.0); must never attest another hash |
 
 Three fuzz targets were added in 2.0.3, one more in 2.0.6. `fuzz_filestore_verify_streamed`
 caught a HIGH-severity infinite-loop bug on its first run
@@ -303,7 +308,7 @@ They exist to prevent regression of classes already caught in audits:
 | Manifest completeness | 2.0.1 (refined 2.5.0) | `[lib] modules` drifting from `src/main.cyr` includes; 2.5.0 skip `#ifdef`-gated includes for opt-in modules |
 | Specific-struct raw-offset guard | 2.0.1 + 2.0.2 | `load64(c+N)`, `load64(ip+N)`, etc. outside defining file |
 | Per-file allowlist | 2.0.4 (extended 2.5.0) | new raw-offset param names appearing in unregistered files; 2.5.0 registers `ta` for `src/tpm_anchor.cyr` |
-| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (959 → 971 assertions) |
+| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (1096 → 1108 assertions) |
 | No raw syscalls | 2.10.3 | any `syscall(` outside a comment in `src/`, `benches/`, `fuzz/`, `tests/` — call the stdlib wrapper (`sys_*`, `xlseek`, `random_bytes`, `eprint`, `clock_epoch_secs`) |
 | Dist freshness | 1.1.1 (sidecar 2.10.7) | `dist/libro.cyr` or its `dist/libro.deps` sidecar missing or stale vs `src/`; `cyrius distlib` must also exit 0 |
 | Uninitialized-patra repro | 2.10.8 | `tests/patra_uninit.cyr` — a process that never calls `patra_init()`; `patrastore_open` must return 0, not SIGSEGV (the suite's own `main` runs `patra_init` first, so it cannot cover this) |

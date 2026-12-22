@@ -95,26 +95,25 @@ sense.
   for time-based operations.
 - RFC 3339 timestamps in serialized entries.
 - RFC 3161 request DER encoding and response parsing via
-  `src/timestamping.cyr`: DER tags checked, PKIStatus must be
-  granted, a token must be present (2.8.11).
+  `src/timestamping.cyr`: DER tags and lengths checked, PKIStatus must
+  be granted, a token must be present (2.8.11), and the token's
+  `messageImprint` must be the attested hash under the stated
+  algorithm (2.12.0).
+- The §2.4.2 nonce check: `ts_attestation_for_request` refuses a token
+  that does not echo the request's nonce (2.12.0). Requests built by
+  libro 2.11.4 and earlier sent at most one byte of theirs.
+- `ts_token_info_parse` reads the TSA's `genTime`, serial number and
+  nonce out of a stored token (2.12.0). SHA-256, SHA-384 and SHA-512
+  imprints; SHA-1 is refused.
 
 **What libro does not verify:**
-- `ts_attestation_new` checks that the TSA response is well-formed
-  DER, that its PKIStatus is granted, and that a token is present. It
-  does **not** verify the TSA's CMS signature over the token, and it
-  does not parse TSTInfo, so it does not confirm that the token's
-  `messageImprint` matches the attested hash or that the nonce echoes
-  the request.
-- An attestation therefore proves "a syntactically valid granted
-  response was obtained", not "a trusted TSA attested to THIS hash at
-  THAT time". A genuine response for one hash can be presented
-  alongside another. `ts_attestation_verify_hash` compares the hash
-  recorded in the attestation, not the token's contents, and the
-  attestation's `created_at` is the local clock.
+- The TSA's CMS signature over the token. An attestation proves "this
+  token names this hash", not "a trusted TSA attested to it at that
+  time": anyone can write a token. The attestation's `created_at` is
+  the local clock.
 - A consumer relying on RFC 3161 evidence verifies the stored token
-  itself against the TSA's certificate chain. TSTInfo binding
-  (`messageImprint` and nonce) is tracked as roadmap 2.12.0; CMS
-  signature verification is under roadmap 2.x.x, blocked on sigil.
+  itself against the TSA's certificate chain. CMS signature
+  verification is under roadmap 2.x.x.
 
 ## Consumer Responsibilities
 
@@ -276,7 +275,7 @@ no transitive graph to audit.
 | Lossless proof JSON RT | Yes (2.6.0) | Limited | Limited | No |
 | Digital signatures | Ed25519 / ML-DSA-65 / hybrid (sigil 3.0) | Various | Various | AWS KMS |
 | Post-quantum signing | **Yes** (FIPS 204 ML-DSA-65 + hybrid) | No (planned) | No (planned) | No |
-| Trusted timestamps | RFC 3161 client; token not verified (consumer pairs TSA and verifies the token) | Consumer | Built-in | AWS |
+| Trusted timestamps | RFC 3161 client; token bound to the hash and nonce, TSA signature not verified (consumer pairs TSA and verifies it) | Consumer | Built-in | AWS |
 | Hardware-rooted attestation | **Yes** (TPM-sealed anchors, opt-in) | No | No | AWS Nitro |
 | Key rotation | `key_id` on every entry | Built-in | Built-in | KMS |
 | Append-only store | MemoryStore / FileStore / PatraStore | Cloud Spanner | Redis + Cloud | S3 |

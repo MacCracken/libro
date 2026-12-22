@@ -86,6 +86,8 @@ include "src/chain_io.cyr"
 include "src/patra_store.cyr"
 include "src/streaming.cyr"
 include "src/proof_json.cyr"
+# RFC 3161 fixtures made by OpenSSL, shared with fuzz and the core bench.
+include "tests/ts_tokens.cyr"
 
 # ================================================================
 # TPM-sealed anchors (2.5.0) — opt-in via -D LIBRO_TPM=1
@@ -2958,6 +2960,335 @@ fn test_ts_request_with_nonce() {
     assert(str_len(ts_request_nonce(req)) == 32, "nonce is 32-char hex");
 }
 
+# --- RFC 3161 binding (2.12.0). Every expected byte is OpenSSL's (tests/ts_tokens.cyr).
+
+fn _t_ts_req(hash, alg, nonce, cert) {
+    var r = ts_request_new(str_from(hash));
+    ts_request_set_hash_alg(r, alg);
+    if (nonce != 0) { ts_request_set_nonce(r, str_from(nonce)); }
+    ts_request_set_cert_req(r, cert);
+    return r;
+}
+
+# 1 when libro encodes `r` as the request whose hex is `want`.
+fn _t_ts_req_is(r, want) {
+    var der = ts_request_to_der(r);
+    if (der == 0) { return 0; }
+    return str_eq(hex_encode_str(str_data(der), str_len(der)), str_from(want));
+}
+
+fn _t_ts_resp(hex) {
+    var h = str_from(hex);
+    return ts_response_from_der(hex_decode_str(h), str_len(h) / 2);
+}
+
+# ⚠ 2.12.0: the request carries the WHOLE nonce. Through 2.11.4 it carried the
+# last byte, and nothing here looked.
+fn test_ts_request_matches_openssl() {
+    assert_eq(_t_ts_req_is(_t_ts_req(TSF_HASH_A, TS_SHA256, TSF_NONCE_A, 0), TSF_REQ_A), 1,
+      "ts request: OpenSSL's bytes, 8-byte nonce");
+    assert_eq(_t_ts_req_is(_t_ts_req(TSF_HASH_A, TS_SHA256, TSF_NONCE_CERTS, 1), TSF_REQ_CERTS), 1,
+      "ts request: OpenSSL's bytes, certReq and a nonce with its top bit set");
+    assert_eq(_t_ts_req_is(_t_ts_req(TSF_HASH_A, TS_SHA256, 0, 0), TSF_REQ_NONONCE), 1,
+      "ts request: OpenSSL's bytes, no nonce");
+    assert_eq(_t_ts_req_is(_t_ts_req(TSF_HASH_A384, TS_SHA384, TSF_NONCE_A384, 0), TSF_REQ_A384), 1,
+      "ts request: OpenSSL's bytes, SHA-384");
+    assert_eq(_t_ts_req_is(_t_ts_req(TSF_HASH_A512, TS_SHA512, TSF_NONCE_A512, 0), TSF_REQ_A512), 1,
+      "ts request: OpenSSL's bytes, SHA-512");
+}
+
+# The INTEGER content for nonce `hex`, as hex; "" when it is refused.
+fn _t_ts_nonce(hex) {
+    var out[40];
+    var n = _ts_nonce_int(str_from(hex), &out);
+    if (n == 0) { return str_from(""); }
+    return hex_encode_str(&out, n);
+}
+
+fn test_ts_nonce_encoding() {
+    assert(str_eq(_t_ts_nonce("8f01a2b3c4d5e6f708192a3b4c5d6e7f"),
+        str_from("008f01a2b3c4d5e6f708192a3b4c5d6e7f")) == 1, "ts nonce: all 16 bytes, padded positive");
+    assert(str_eq(_t_ts_nonce("7f00000000000001"), str_from("7f00000000000001")) == 1,
+      "ts nonce: zeros after the first byte stay");
+    assert(str_eq(_t_ts_nonce("0000ab"), str_from("00ab")) == 1, "ts nonce: leading zeros go, the sign byte stays");
+    assert(str_eq(_t_ts_nonce("00000b"), str_from("0b")) == 1, "ts nonce: leading zeros go");
+    # At every length, so a read past the nonce cannot land on a lucky byte.
+    var zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+    var zi = 1;
+    var one = 0;
+    while (zi <= 32) {
+        var zo[40];
+        memset(&zo, 0xFF, 40);
+        if (_ts_nonce_int(str_new(zeros, zi * 2), &zo) == 1 && load8(&zo) == 0) { one += 1; }
+        zi += 1;
+    }
+    assert_eq(one, 32, "ts nonce: zero is one byte, at every length");
+    var max = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    assert_eq(str_len(_t_ts_nonce(max)), 66, "ts nonce: 32 bytes is the longest");
+    assert_eq(str_len(_t_ts_nonce("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")), 0,
+      "ts nonce: 33 bytes is refused");
+    assert_eq(str_len(_t_ts_nonce("abc")), 0, "ts nonce: an odd length is refused");
+    assert_eq(str_len(_t_ts_nonce("zz")), 0, "ts nonce: not hex is refused");
+    assert_eq(str_len(_t_ts_nonce("")), 0, "ts nonce: empty is refused");
+
+    # A request that cannot carry its nonce is not sent without it.
+    assert(ts_request_to_der(_t_ts_req(TSF_HASH_A, TS_SHA256, "zz", 1)) == 0,
+      "ts request: a nonce that is not hex is no request");
+    assert(ts_request_to_der(_t_ts_req(TSF_HASH_A, TS_SHA256, max, 1)) != 0, "ts request: a 32-byte nonce encodes");
+    assert(ts_request_to_der(_t_ts_req(TSF_HASH_A, TS_SHA384, 0, 1)) == 0,
+      "ts request: a SHA-256 hash is not a SHA-384 one");
+    assert(ts_request_to_der(_t_ts_req(TSF_HASH_A384, TS_SHA512, 0, 1)) == 0,
+      "ts request: a SHA-384 hash is not a SHA-512 one");
+    assert(ts_request_to_der(_t_ts_req(TSF_HASH_A, 7, 0, 1)) == 0, "ts request: an unknown algorithm is no request");
+
+    # The generated nonce reaches the wire whole. Its first byte is 0 one time in
+    # 256, so compare with the encoder, and the length with what 16 bytes need.
+    var r = _t_ts_req(TSF_HASH_A, TS_SHA256, 0, 0);
+    ts_request_generate_nonce(r);
+    var ni[40];
+    var nl = _ts_nonce_int(ts_request_nonce(r), &ni);
+    var der = ts_request_to_der(r);
+    assert(nl >= 8, "ts request: a generated nonce is not a byte or two");
+    assert_eq(memeq(str_data(der) + str_len(der) - nl, &ni, nl), 1, "ts request: a generated nonce is sent whole");
+}
+
+fn test_ts_token_info() {
+    var i = ts_token_info_parse(ts_response_token(_t_ts_resp(TSF_RESP_FULL)));
+    assert(i != 0, "ts token: a token with every optional field parses");
+    if (i != 0) {
+        assert_eq(ts_token_info_hash_alg(i), TS_SHA256, "ts token: algorithm");
+        assert(str_eq(ts_token_info_hash(i), str_from(TSF_HASH_A)) == 1, "ts token: hash");
+        assert(str_eq(ts_token_info_serial(i), str_from("05")) == 1, "ts token: serial");
+        assert(str_eq(ts_token_info_gen_time(i), str_from("2026-12-22T05:21:26.65Z")) == 1,
+          "ts token: the TSA's time, with its fraction");
+        assert(str_eq(ts_token_info_nonce(i), str_from(TSF_NONCE_FULL)) == 1, "ts token: nonce, without the sign byte");
+    }
+    var j = ts_token_info_parse(ts_response_token(_t_ts_resp(TSF_RESP_A384)));
+    assert(j != 0, "ts token: SHA-384 parses");
+    if (j != 0) {
+        assert_eq(ts_token_info_hash_alg(j), TS_SHA384, "ts token: SHA-384 algorithm");
+        assert(str_eq(ts_token_info_hash(j), str_from(TSF_HASH_A384)) == 1, "ts token: SHA-384 hash");
+        assert(str_eq(ts_token_info_gen_time(j), str_from("2026-12-22T05:21:26Z")) == 1, "ts token: a whole second");
+    }
+    var k = ts_token_info_parse(ts_response_token(_t_ts_resp(TSF_RESP_NONONCE)));
+    assert(k != 0, "ts token: no nonce parses");
+    if (k != 0) { assert(ts_token_info_nonce(k) == 0, "ts token: and reads as none"); }
+    assert(ts_token_info_parse(ts_response_token(_t_ts_resp(TSF_RESP_SHA1))) == 0, "ts token: SHA-1 is refused");
+    assert(ts_token_info_parse(0) == 0, "ts token: null");
+    assert(ts_token_info_parse(str_from("")) == 0, "ts token: empty");
+    assert(ts_token_info_parse(str_from("zz")) == 0, "ts token: not hex");
+}
+
+# 1 when the hex token parses.
+fn _t_ts_ok(hex) {
+    if (ts_token_info_parse(str_from(hex)) == 0) { return 0; }
+    return 1;
+}
+
+# 1 when response A's token still parses with byte `off` set to `val`. Token
+# offsets are from `openssl asn1parse`.
+fn _t_ts_edit(off, val) {
+    var h = ts_response_token(_t_ts_resp(TSF_RESP_A));
+    var d = hex_decode_str(h);
+    store8(d + off, val);
+    if (ts_token_info_parse(hex_encode_str(d, str_len(h) / 2)) == 0) { return 0; }
+    return 1;
+}
+
+fn test_ts_token_shapes() {
+    assert_eq(_t_ts_ok(TSF_TOK_PLAIN), 1, "ts shape: the control parses");
+    assert_eq(_t_ts_ok(TSF_TOK_NOPARAMS), 1, "ts shape: absent hash parameters are legal");
+    assert_eq(_t_ts_ok(TSF_TOK_CRLS), 1, "ts shape: CRLs are legal");
+    assert_eq(_t_ts_ok(TSF_TOK_EXTS), 1, "ts shape: tsa and extensions are legal");
+    assert_eq(_t_ts_ok(TSF_TOK_NOSIGNER), 0, "ts shape: no SignerInfo is refused");
+    assert_eq(_t_ts_ok(TSF_TOK_TRAILING), 0, "ts shape: a second nonce is refused");
+    assert_eq(_t_ts_ok(TSF_TOK_ORDER), 0, "ts shape: fields out of order are refused");
+    assert_eq(_t_ts_ok(TSF_TOK_FRAC0), 0, "ts shape: a time fraction ending in 0 is refused");
+    assert_eq(_t_ts_ok(TSF_TOK_FRACNONE), 0, "ts shape: an empty time fraction is refused");
+    assert_eq(_t_ts_ok(TSF_TOK_NOSECS), 0, "ts shape: a time without seconds is refused");
+    assert_eq(_t_ts_ok(TSF_TOK_EMPTYNONCE), 0, "ts shape: an empty nonce is refused");
+    assert_eq(_t_ts_ok(TSF_TOK_LEAP), 1, "ts shape: a leap second is legal");
+    # Something after the last field, at each level: hidden data is refused.
+    assert_eq(_t_ts_ok(TSF_TOK_X_IMPRINT), 0, "ts extra: in messageImprint");
+    assert_eq(_t_ts_ok(TSF_TOK_X_OCTETS), 0, "ts extra: after TSTInfo");
+    assert_eq(_t_ts_ok(TSF_TOK_X_CONTENT), 0, "ts extra: in the content wrapper");
+    assert_eq(_t_ts_ok(TSF_TOK_X_ENCAP), 0, "ts extra: in encapContentInfo");
+    assert_eq(_t_ts_ok(TSF_TOK_X_SIGNED), 0, "ts extra: in SignedData");
+    assert_eq(_t_ts_ok(TSF_TOK_X_EXPLICIT), 0, "ts extra: in the SignedData wrapper");
+    assert_eq(_t_ts_ok(TSF_TOK_X_INFO), 0, "ts extra: in ContentInfo");
+
+    assert_eq(_t_ts_edit(14, 0x02), 1, "ts edit: (control) writing the byte already there");
+    assert_eq(_t_ts_edit(14, 0x01), 0, "ts edit: content type data, not signedData");
+    assert_eq(_t_ts_edit(57, 0x05), 0, "ts edit: signed content that is not a TSTInfo");
+    assert_eq(_t_ts_edit(66, 0x02), 0, "ts edit: TSTInfo version 2");
+    assert_eq(_t_ts_edit(86, 0x04), 0, "ts edit: SHA-224");
+    assert_eq(_t_ts_edit(87, 0x02), 0, "ts edit: SHA-384 over 32 bytes");
+    assert_eq(_t_ts_edit(88, 0x04), 0, "ts edit: hash parameters that are not NULL");
+    assert_eq(_t_ts_edit(61, 91), 0, "ts edit: an OCTET STRING one byte short of its parent");
+    assert_eq(_t_ts_edit(91, 31), 0, "ts edit: a 31-byte hash");
+    assert_eq(_t_ts_edit(134, 51), 0, "ts edit: month 13");
+    assert_eq(_t_ts_edit(136, 48), 1, "ts edit: (control) day 20");
+    assert_eq(_t_ts_edit(135, 51), 0, "ts edit: day 32");
+    assert_eq(_t_ts_edit(141, 55), 0, "ts edit: second 76");
+    assert_eq(_t_ts_edit(130, 65), 0, "ts edit: a year with a letter in it");
+    assert_eq(_t_ts_edit(137, 50), 0, "ts edit: hour 25");
+    assert_eq(_t_ts_edit(139, 54), 0, "ts edit: minute 61");
+    assert_eq(_t_ts_edit(143, 48), 0, "ts edit: a time with no Z");
+    assert_eq(_t_ts_edit(144, 0x05), 0, "ts edit: an unknown field where the nonce goes");
+    assert_eq(_t_ts_edit(154, 0x30), 0, "ts edit: signerInfos that is not a SET");
+
+    # Every prefix of a real token, and the token with a byte after it.
+    var h = ts_response_token(_t_ts_resp(TSF_RESP_A));
+    var n = str_len(h) / 2;
+    var parsed = 0;
+    var i = 0;
+    while (i < n) {
+        if (ts_token_info_parse(str_new(str_data(h), i * 2)) != 0) { parsed += 1; }
+        i += 1;
+    }
+    assert_eq(n, 483, "ts prefix: (precondition) the whole token was cut");
+    assert_eq(parsed, 0, "ts prefix: no truncated token parses");
+    assert(ts_token_info_parse(h) != 0, "ts prefix: the whole one does");
+    assert(ts_token_info_parse(str_cat(h, str_from("00"))) == 0, "ts prefix: nor one with a byte after it");
+}
+
+# 1 when the TLV reader takes hex `h`, then `zeros` zero bytes, as one SEQUENCE.
+fn _t_der_seq(h, zeros) {
+    var n = strlen(h) / 2;
+    var buf = alloc(n + zeros + 1);
+    memset(buf, 0, n + zeros + 1);
+    hex_decode_into(h, n * 2, buf);
+    var total, v = _der_parse_tlv_tagged(buf, n + zeros, DER_SEQUENCE);
+    if (total == 0) { return 0; }
+    return 1;
+}
+
+fn test_der_lengths_are_der() {
+    assert_eq(_t_der_seq("30020500", 0), 1, "der: (control) a short length");
+    assert_eq(_t_der_seq("30800000", 0), 0, "der: an indefinite length is refused");
+    assert_eq(_t_der_seq("3081020500", 0), 0, "der: a short length in long form is refused");
+    assert_eq(_t_der_seq("308180", 128), 1, "der: (control) 128 bytes in long form");
+    assert_eq(_t_der_seq("30820080", 128), 0, "der: a leading zero length byte is refused");
+    assert_eq(_t_der_seq("3089010000000000000080", 128), 0, "der: a length that wraps 64 bits is refused");
+    assert_eq(_t_der_seq("30840000000105", 0), 0, "der: a 4-byte length for one byte is refused");
+
+    # A PKIStatus of 2^64 used to fold to 0, granted.
+    assert_eq(ts_status_is_granted(ts_response_status(_t_ts_resp("30053003020100"))), 1,
+      "status: (control) 0 is granted");
+    assert_eq(ts_status_is_granted(ts_response_status(_t_ts_resp("300d300b0209010000000000000000"))), 0,
+      "status: 2^64 is not granted");
+}
+
+fn _t_ts_attests(hash, alg, resp) {
+    if (ts_attestation_new(str_from(hash), TS_ENTRY_HASH, alg, _t_ts_resp(resp)) == 0) { return 0; }
+    return 1;
+}
+
+# ⚠ 2.12.0: THE FINDING. A genuine granted response for one hash used to make an
+# attestation for any other.
+fn test_ts_attestation_binds_hash() {
+    assert_eq(_t_ts_attests(TSF_HASH_A, TS_SHA256, TSF_RESP_A), 1, "bind: a response for this hash attests it");
+    assert_eq(_t_ts_attests(TSF_HASH_A, TS_SHA256, TSF_RESP_CERTS), 1, "bind: with the TSA certificate inside");
+    assert_eq(_t_ts_attests(TSF_HASH_A, TS_SHA256, TSF_RESP_FULL), 1, "bind: with every optional field");
+    assert_eq(_t_ts_attests(TSF_HASH_A384, TS_SHA384, TSF_RESP_A384), 1, "bind: SHA-384");
+    assert_eq(_t_ts_attests(TSF_HASH_A512, TS_SHA512, TSF_RESP_A512), 1, "bind: SHA-512");
+    assert_eq(_t_ts_attests(TSF_HASH_B, TS_SHA256, TSF_RESP_B), 1, "bind: (control) response B is genuine");
+
+    assert_eq(_t_ts_attests(TSF_HASH_A, TS_SHA256, TSF_RESP_B), 0,
+      "bind: a genuine response for another hash is refused");
+    assert_eq(_t_ts_attests(TSF_HASH_A, TS_SHA256, TSF_RESP_A384), 0, "bind: another algorithm is refused");
+    assert_eq(_t_ts_attests(TSF_HASH_A384, TS_SHA512, TSF_RESP_A384), 0,
+      "bind: the stated algorithm must be the token's");
+    # The first 32 bytes of a SHA-384 imprint are not a SHA-256 hash.
+    assert(ts_attestation_new(str_new(TSF_HASH_A384, 64), TS_ENTRY_HASH, TS_SHA256, _t_ts_resp(TSF_RESP_A384)) == 0,
+      "bind: a longer hash cut to size is refused");
+    assert_eq(_t_ts_attests(TSF_HASH_A, TS_SHA256, TSF_RESP_SHA1), 0, "bind: a SHA-1 imprint is refused");
+    assert_eq(_t_ts_attests("hh", TS_SHA256, TSF_RESP_A), 0, "bind: a hash of the wrong size is refused");
+    assert_eq(_t_ts_attests(TSF_HASH_A, 9, TSF_RESP_A), 0, "bind: an unknown algorithm is refused");
+    assert(ts_attestation_new(0, TS_ENTRY_HASH, TS_SHA256, _t_ts_resp(TSF_RESP_A)) == 0,
+      "bind: a null hash is refused");
+
+    # One bit of the hash, at each of its 32 bytes.
+    var h = str_clone(str_from(TSF_HASH_A));
+    var d = str_data(h);
+    var resp = _t_ts_resp(TSF_RESP_A);
+    var refused = 0;
+    var i = 0;
+    while (i < 64) {
+        var was = load8(d + i);
+        if (was == 48) { store8(d + i, 49); } else { store8(d + i, 48); }
+        if (ts_attestation_new(h, TS_ENTRY_HASH, TS_SHA256, resp) == 0) { refused += 1; }
+        store8(d + i, was);
+        i += 1;
+    }
+    assert_eq(refused, 64, "bind: a hash wrong in one character is refused, at every position");
+    assert(ts_attestation_new(h, TS_ENTRY_HASH, TS_SHA256, resp) != 0, "bind: and the right one is taken");
+
+    # The Merkle form takes the tree's root.
+    var c = chain_new();
+    chain_append(c, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+    var tree = merkle_build(chain_entries(c));
+    assert(ts_attestation_for_merkle_root(tree, resp) == 0, "bind: a response for another root is refused");
+    vec_push(merkle_tree_nodes(tree), str_from(TSF_HASH_A));    # the root is the last node
+    var a = ts_attestation_for_merkle_root(tree, resp);
+    assert(a != 0, "bind: a response for this root is taken");
+    if (a != 0) { assert_eq(ts_attestation_subject(a), TS_MERKLE_ROOT, "bind: as a Merkle root"); }
+}
+
+fn _t_ts_for(nonce, resp) {
+    var r = _t_ts_req(TSF_HASH_A, TS_SHA256, nonce, 1);
+    if (ts_attestation_for_request(r, TS_ENTRY_HASH, _t_ts_resp(resp)) == 0) { return 0; }
+    return 1;
+}
+
+fn test_ts_attestation_echoes_nonce() {
+    assert_eq(_t_ts_for(TSF_NONCE_A, TSF_RESP_A), 1, "nonce: the request's own response");
+    assert_eq(_t_ts_for(TSF_NONCE_CERTS, TSF_RESP_CERTS), 1, "nonce: with its top bit set");
+    assert_eq(_t_ts_for("0000" + "157185394d169e01", TSF_RESP_A), 1, "nonce: leading zeros are the same number");
+    assert_eq(_t_ts_for(TSF_NONCE_A, TSF_RESP_CERTS), 0, "nonce: a response to an earlier request is refused");
+    assert_eq(_t_ts_for("01", TSF_RESP_A), 0, "nonce: the last byte alone is not the nonce");
+    assert_eq(_t_ts_for("157185394d169e", TSF_RESP_A), 0, "nonce: nor is a prefix");
+    assert_eq(_t_ts_for(TSF_NONCE_A, TSF_RESP_NONONCE), 0, "nonce: asked for and missing is refused");
+    assert_eq(_t_ts_for("zz", TSF_RESP_A), 0, "nonce: one that is not hex matches nothing");
+    assert_eq(_t_ts_for(0, TSF_RESP_A), 1, "nonce: not asked for, so not checked");
+    assert_eq(_t_ts_for(0, TSF_RESP_NONONCE), 1, "nonce: none on either side");
+    assert_eq(_t_ts_for(0, TSF_RESP_B), 0, "nonce: the hash is still bound");
+    assert(ts_attestation_for_request(0, TS_ENTRY_HASH, _t_ts_resp(TSF_RESP_A)) == 0, "nonce: a null request");
+}
+
+fn test_ts_attestation_verify_hash_checks_token() {
+    var ha = str_from(TSF_HASH_A);
+    var a = ts_attestation_new(ha, TS_ENTRY_HASH, TS_SHA256, _t_ts_resp(TSF_RESP_A));
+    assert(a != 0, "verify: (precondition) an attestation");
+    if (a == 0) { return 0; }
+    assert_eq(ts_attestation_verify_hash(a, ha), 1, "verify: it attests its hash");
+    assert_eq(ts_attestation_verify_hash(a, str_from(TSF_HASH_B)), 0, "verify: and no other");
+    assert_eq(ts_attestation_verify_hash(a, 0), 0, "verify: a null hash");
+    assert_eq(ts_attestation_verify_hash(0, ha), 0, "verify: a null attestation");
+
+    # Nothing kept, however often it is asked.
+    var g0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    var i = 0;
+    while (i < 20) { ts_attestation_verify_hash(a, ha); i += 1; }
+    assert_eq(_t_fl_live_end(n0), 0, "verify: keeps no freelist block");
+    assert_eq(alloc_used() - g0, 0, "verify: keeps no global heap");
+
+    # The token names hash A; the record says B. Neither is attested.
+    ts_attestation_set_hash(a, str_from(TSF_HASH_B));
+    assert_eq(ts_attestation_verify_hash(a, ha), 0, "verify: a changed record is refused for the token's hash");
+    assert_eq(ts_attestation_verify_hash(a, str_from(TSF_HASH_B)), 0, "verify: and for its own");
+    ts_attestation_set_hash(a, ha);
+    assert_eq(ts_attestation_verify_hash(a, ha), 1, "verify: (control) restored");
+
+    # The recorded hash still matches; the token is another hash's.
+    ts_attestation_set_token(a, ts_response_token(_t_ts_resp(TSF_RESP_B)));
+    assert_eq(ts_attestation_verify_hash(a, ha), 0, "verify: a swapped token is refused");
+    ts_attestation_set_token(a, 0);
+    assert_eq(ts_attestation_verify_hash(a, ha), 0, "verify: so is a missing one");
+    return 0;
+}
+
 fn test_ts_status() {
     assert(ts_status_is_granted(TS_GRANTED) == 1, "granted is granted");
     assert(ts_status_is_granted(TS_GRANTED_WITH_MODS) == 1, "granted_with_mods is granted");
@@ -3409,6 +3740,21 @@ fn test_layout_ts_attestation() {
     assert(ts_attestation_token(tsa_layout)      == 0x4444444444444444, "ts_attestation.token at +24");
     assert(ts_attestation_tsa_url(tsa_layout)    == 0x5555555555555555, "ts_attestation.tsa_url at +32");
     assert(ts_attestation_created_at(tsa_layout) == 0x6666666666666666, "ts_attestation.created_at at +40");
+}
+
+fn test_layout_ts_token_info() {
+    # 5 fields x 8 bytes, written through the setters: the constructor uses them.
+    var ti = fl_alloc(40);
+    ts_token_info_set_hash_alg(ti, 1);
+    ts_token_info_set_hash(ti, 2);
+    ts_token_info_set_serial(ti, 3);
+    ts_token_info_set_gen_time(ti, 4);
+    ts_token_info_set_nonce(ti, 5);
+    assert_eq(ts_token_info_hash_alg(ti), 1, "ts_token_info.hash_alg");
+    assert_eq(ts_token_info_hash(ti), 2, "ts_token_info.hash");
+    assert_eq(ts_token_info_serial(ti), 3, "ts_token_info.serial");
+    assert_eq(ts_token_info_gen_time(ti), 4, "ts_token_info.gen_time");
+    assert_eq(ts_token_info_nonce(ti), 5, "ts_token_info.nonce");
 }
 
 fn test_layout_retention() {
@@ -5735,6 +6081,14 @@ fn main() {
     test_group("Timestamping");
     test_ts_request_der();
     test_ts_request_with_nonce();
+    test_ts_request_matches_openssl();
+    test_ts_nonce_encoding();
+    test_ts_token_info();
+    test_ts_token_shapes();
+    test_der_lengths_are_der();
+    test_ts_attestation_binds_hash();
+    test_ts_attestation_echoes_nonce();
+    test_ts_attestation_verify_hash_checks_token();
     test_ts_status();
 
     test_group("Kernel audit");
@@ -5762,6 +6116,7 @@ fn main() {
     test_layout_ts_request();
     test_layout_ts_response();
     test_layout_ts_attestation();
+    test_layout_ts_token_info();
     test_layout_retention();
     test_layout_proof_node();
     test_layout_merkle_proof();

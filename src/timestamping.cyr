@@ -11,36 +11,26 @@ var DER_OCTET_STRING = 0x04;
 var DER_BOOLEAN = 0x01;
 var DER_OID = 0x06;
 var DER_NULL = 0x05;
+var DER_SET = 0x31;
+var DER_GENERALIZED_TIME = 0x18;
+var DER_CONTEXT_0 = 0xA0;    # [0], constructed
+var DER_CONTEXT_1 = 0xA1;    # [1], constructed
 
 # ================================================================
-# OID bytes for hash algorithms (pre-encoded)
+# OID content bytes
 # ================================================================
-# SHA-256: 2.16.840.1.101.3.4.2.1
-# SHA-384: 2.16.840.1.101.3.4.2.2
-# SHA-512: 2.16.840.1.101.3.4.2.3
+# 2.12.0: literals. The three hash OIDs were built into heap buffers on first
+# use, and the "built" flag was the first buffer's pointer, set before its bytes
+# and before the other two: a second thread could read a half-written OID.
 
-var _oid_sha256 = 0;
-var _oid_sha384 = 0;
-var _oid_sha512 = 0;
-
-fn _ts_init_oids() {
-    if (_oid_sha256 != 0) { return 0; }
-    _oid_sha256 = alloc(9);
-    store8(_oid_sha256, 0x60); store8(_oid_sha256 + 1, 0x86);
-    store8(_oid_sha256 + 2, 0x48); store8(_oid_sha256 + 3, 0x01);
-    store8(_oid_sha256 + 4, 0x65); store8(_oid_sha256 + 5, 0x03);
-    store8(_oid_sha256 + 6, 0x04); store8(_oid_sha256 + 7, 0x02);
-    store8(_oid_sha256 + 8, 0x01);
-
-    _oid_sha384 = alloc(9);
-    memcpy(_oid_sha384, _oid_sha256, 8);
-    store8(_oid_sha384 + 8, 0x02);
-
-    _oid_sha512 = alloc(9);
-    memcpy(_oid_sha512, _oid_sha256, 8);
-    store8(_oid_sha512 + 8, 0x03);
-    return 0;
-}
+# SHA-256 / 384 / 512: 2.16.840.1.101.3.4.2.{1,2,3}
+var _TS_OID_SHA256 = "\x60\x86\x48\x01\x65\x03\x04\x02\x01";
+var _TS_OID_SHA384 = "\x60\x86\x48\x01\x65\x03\x04\x02\x02";
+var _TS_OID_SHA512 = "\x60\x86\x48\x01\x65\x03\x04\x02\x03";
+# CMS signedData, 1.2.840.113549.1.7.2
+var _TS_OID_SIGNED_DATA = "\x2A\x86\x48\x86\xF7\x0D\x01\x07\x02";
+# id-ct-TSTInfo, 1.2.840.113549.1.9.16.1.4
+var _TS_OID_TST_INFO = "\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x04";
 
 # ================================================================
 # Hash algorithm enum
@@ -52,12 +42,21 @@ enum TsHashAlg {
     TS_SHA512 = 2;
 }
 
+# The OID's 9 content bytes, or 0 for a value outside TsHashAlg. 2.12.0: an
+# unknown value used to get SHA-256's OID.
 fn ts_hash_oid(alg) {
-    _ts_init_oids();
-    if (alg == TS_SHA256) { return _oid_sha256; }
-    if (alg == TS_SHA384) { return _oid_sha384; }
-    if (alg == TS_SHA512) { return _oid_sha512; }
-    return _oid_sha256;
+    if (alg == TS_SHA256) { return _TS_OID_SHA256; }
+    if (alg == TS_SHA384) { return _TS_OID_SHA384; }
+    if (alg == TS_SHA512) { return _TS_OID_SHA512; }
+    return 0;
+}
+
+# Digest size in bytes, or 0 for a value outside TsHashAlg. 2.12.0.
+fn ts_hash_len(alg) {
+    if (alg == TS_SHA256) { return 32; }
+    if (alg == TS_SHA384) { return 48; }
+    if (alg == TS_SHA512) { return 64; }
+    return 0;
 }
 
 fn ts_hash_oid_len(alg) { return 9; }
@@ -169,13 +168,46 @@ fn ts_request_generate_nonce(r) {
     return r;
 }
 
+# Longest nonce a request may carry, in bytes. libro generates 16.
+var TS_NONCE_MAX = 32;
+
+# The content bytes of the DER INTEGER for the hex nonce `nonce_hex`, written to
+# `out` (TS_NONCE_MAX + 1 bytes): leading zero bytes dropped, and one put back
+# when the top bit is set, so the value stays positive. Returns the length, or 0
+# when the nonce is empty, not hex, odd, or over TS_NONCE_MAX bytes.
+#
+# ⚠ 2.12.0: ONE ENCODER, for the request that sends the nonce and the check that
+# looks for its echo. The request had its own, and its loop for leading zeros
+# jumped to the LAST byte at the first non-zero one. Every request libro built
+# through 2.11.4 sent a nonce of at most one byte, whatever the caller set, so a
+# replayed response matched one time in 256. It also wrote any nonce over 30
+# bytes past a 32-byte buffer and read a non-hex one from address 0.
+fn _ts_nonce_int(nonce_hex, out) {
+    if (nonce_hex == 0) { return 0; }
+    var hl = str_len(nonce_hex);
+    if (hl > TS_NONCE_MAX * 2) { return 0; }
+    var raw[32];
+    if (hex_decode_into(str_data(nonce_hex), hl, &raw) == 0) { return 0; }
+    var n = hl / 2;
+    var start = 0;
+    while (start < n - 1 && (load8(&raw + start) & 0xFF) == 0) { start += 1; }
+    var pad = 0;
+    if ((load8(&raw + start) & 0x80) != 0) {
+        store8(out, 0);
+        pad = 1;
+    }
+    memcpy(out + pad, &raw + start, n - start);
+    return pad + n - start;
+}
+
 # ================================================================
 # Encode TimestampRequest to DER
 # ================================================================
-# Returns: { buffer_ptr, length } as Str (buffer is the data, len is the DER length)
+# Returns: { buffer_ptr, length } as Str (buffer is the data, len is the DER
+# length), or 0 when the request cannot be encoded: an unknown algorithm, a hash
+# that is not hex or not that algorithm's size, or a nonce _ts_nonce_int refuses.
 
 fn ts_request_to_der(r) {
-    _ts_init_oids();
     var work = alloc(512);
     var pos = 0;
 
@@ -187,6 +219,7 @@ fn ts_request_to_der(r) {
 
     # 2. AlgorithmIdentifier SEQUENCE { OID, NULL }
     var oid = ts_hash_oid(load64(r));
+    if (oid == 0) { return 0; }
     var oid_buf = alloc(16);
     var oid_tlv_len = _der_write_tlv(oid_buf, DER_OID, oid, 9);
 
@@ -220,8 +253,9 @@ fn ts_request_to_der(r) {
     var hash_bytes_len = hash_hex_len / 2;
     if (hash_bytes_len == 0 || hash_bytes_len > 64) { return 0; }
     # The digest must be the size the declared algorithm produces, or the
-    # messageImprint claims one thing and carries another.
-    if (load64(r) == TS_SHA256 && hash_bytes_len != 32) { return 0; }
+    # messageImprint claims one thing and carries another. 2.12.0: for all
+    # three; only SHA-256 was checked.
+    if (hash_bytes_len != ts_hash_len(load64(r))) { return 0; }
     var hash_bytes = hex_decode_str(hash_hex);
     if (hash_bytes == 0) { return 0; }
 
@@ -245,32 +279,14 @@ fn ts_request_to_der(r) {
     # 5. Optional nonce
     var nonce_str = load64(r + 16);
     if (nonce_str != 0) {
-        var nonce_bytes = hex_decode_str(nonce_str);
-        var nonce_bytes_len = str_len(nonce_str) / 2;
-        # Trim leading zeros for DER integer
-        var nonce_start = 0;
-        var ns_max = nonce_bytes_len - 1;
-        while (nonce_start < ns_max) {
-            var nb = load8(nonce_bytes + nonce_start);
-            if ((nb & 0xFF) != 0) { nonce_start = ns_max; }
-            if ((nb & 0xFF) == 0) {
-                nonce_start += 1;
-            }
+        var nonce_enc[33];
+        var nonce_enc_len = _ts_nonce_int(nonce_str, &nonce_enc);
+        if (nonce_enc_len == 0) {
+            sakshi_error("timestamping: nonce is not 1 to 32 bytes of hex", 47);
+            return 0;
         }
-        var trimmed = nonce_bytes + nonce_start;
-        var trimmed_len = nonce_bytes_len - nonce_start;
-        # If high bit set, prepend 0x00
-        var nonce_enc = alloc(trimmed_len + 1);
-        var nonce_enc_len = trimmed_len;
-        if ((load8(trimmed) & 0x80) != 0) {
-            store8(nonce_enc, 0);
-            memcpy(nonce_enc + 1, trimmed, trimmed_len);
-            nonce_enc_len = trimmed_len + 1;
-        } else {
-            memcpy(nonce_enc, trimmed, trimmed_len);
-        }
-        var nonce_tlv = alloc(32);
-        var nonce_tlv_len = _der_write_tlv(nonce_tlv, DER_INTEGER, nonce_enc, nonce_enc_len);
+        var nonce_tlv = alloc(48);
+        var nonce_tlv_len = _der_write_tlv(nonce_tlv, DER_INTEGER, &nonce_enc, nonce_enc_len);
         memcpy(work + pos, nonce_tlv, nonce_tlv_len);
         pos = pos + nonce_tlv_len;
     }
@@ -312,6 +328,10 @@ var DER_TAG_SEQUENCE = 0x30;
 # _der_decode_unsigned over whatever followed produced a "status". If that
 # status came out 0 or 1, ts_status_is_granted returned 1 and
 # ts_attestation_new built a GRANTED attestation out of junk.
+#
+# 2.12.0: DER lengths only. An indefinite length (0x80) read as an empty value,
+# a length over 8 bytes wrapped, and a length in more bytes than it needs was
+# accepted. RFC 3161 responses are DER, where each length has one encoding.
 fn _der_parse_tlv_tagged(data, data_len, expect_tag) {
     if (data_len < 2) { return (0, 0); }
     if (expect_tag != 0) {
@@ -324,6 +344,7 @@ fn _der_parse_tlv_tagged(data, data_len, expect_tag) {
 
     if (len_byte >= 128) {
         var num_bytes = len_byte & 0x7F;
+        if (num_bytes > 4) { return (0, 0); }
         if (data_len < 2 + num_bytes) { return (0, 0); }
         length = 0;
         var i = 0;
@@ -332,6 +353,8 @@ fn _der_parse_tlv_tagged(data, data_len, expect_tag) {
             i += 1;
         }
         header_size = 2 + num_bytes;
+        if (length < 128) { return (0, 0); }              # 0x80 too: its length is 0
+        if ((load8(data + 2) & 0xFF) == 0) { return (0, 0); }
     }
 
     var total = header_size + length;
@@ -395,6 +418,14 @@ fn ts_response_from_der(data, data_len) {
         return resp;
     }
     var st_len = st_total - (st_data - si_data);
+    # 2.12.0: a PKIStatus is 0 to 5, one byte. A longer INTEGER was folded into
+    # 64 bits, so nine bytes ending in eight zeros read as 0, granted.
+    if (st_len != 1) {
+        store64(resp, TS_REJECTION);
+        store64(resp + 8, 0);
+        store64(resp + 16, str_from("status integer parse error"));
+        return resp;
+    }
 
     var status_val = _der_decode_unsigned(st_data, st_len);
     store64(resp, status_val);
@@ -414,6 +445,303 @@ fn ts_response_from_der(data, data_len) {
 }
 
 # ================================================================
+# TimeStampToken: the TSTInfo inside it (2.12.0)
+# ================================================================
+# A token is a CMS ContentInfo holding a SignedData whose content is a DER
+# TSTInfo: the hash the TSA was shown, under which algorithm, when, and the nonce
+# of the request. The walk below reads every field in order and requires each
+# level to end exactly where its parent says, so nothing is skipped over
+# unread. It does NOT check the signature: see ts_attestation_new.
+#
+#   ContentInfo { signedData OID, [0] { SignedData } }
+#   SignedData  { version, digestAlgorithms SET,
+#                 { TSTInfo OID, [0] { OCTET STRING { TSTInfo } } },
+#                 [0] certificates?, [1] crls?, signerInfos SET }
+#   TSTInfo     { version 1, policy OID, { { hash OID, NULL? }, OCTET STRING },
+#                 serial INTEGER, genTime, accuracy?, ordering?, nonce?,
+#                 [0] tsa?, [1] extensions? }
+
+# Where the fields are inside the caller's token bytes. Internal: pointers, no copies.
+#derive(accessors)
+struct _tst { alg; hash; serial; serial_len; time; time_len; nonce; nonce_len; }
+
+# Read one TLV of `tag` at `p`, inside a value that ends at `end`. Returns (value,
+# after); `after` is 0 when it is not there or does not fit.
+fn _ts_take(p, end, tag) {
+    var total, v = _der_parse_tlv_tagged(p, end - p, tag);
+    if (total == 0) { return (0, 0); }
+    return (v, p + total);
+}
+
+# The tag byte at `p`, or 0 at `end`.
+fn _ts_peek(p, end) {
+    if (p >= end) { return 0; }
+    return load8(p) & 0xFF;
+}
+
+# Step over an OPTIONAL field of `tag`. Returns the position after it, `p` itself
+# when it is absent, or 0 when it is there and malformed.
+fn _ts_skip_opt(p, end, tag) {
+    if (_ts_peek(p, end) != tag) { return p; }
+    var v, after = _ts_take(p, end, tag);
+    return after;
+}
+
+# 1 when the bytes in [v, after) are the `n` bytes at `want`.
+fn _ts_is(v, after, want, n) {
+    if (after - v != n) { return 0; }
+    return memeq(v, want, n);
+}
+
+# The TsHashAlg of an AlgorithmIdentifier's content in [p, end), or -1. The
+# parameters are absent or NULL (RFC 5754).
+fn _ts_hash_alg(p, end) {
+    var o, after = _ts_take(p, end, DER_OID);
+    if (after == 0) { return -1; }
+    if (after != end) {
+        var nv, na = _ts_take(after, end, DER_NULL);
+        if (na != end || nv != end) { return -1; }
+    }
+    var alg = TS_SHA256;
+    while (alg <= TS_SHA512) {
+        if (_ts_is(o, after, ts_hash_oid(alg), 9) == 1) { return alg; }
+        alg += 1;
+    }
+    return -1;
+}
+
+# 1 when [v, after) is a GeneralizedTime RFC 3161 allows: YYYYMMDDhhmmss, an
+# optional fraction that does not end in 0, and Z.
+fn _ts_time_ok(v, after) {
+    var n = after - v;
+    if (n < 15) { return 0; }
+    if (load8(v + n - 1) != 90) { return 0; }                # 'Z'
+    var i = 0;
+    while (i < n - 1) {
+        var ch = load8(v + i) & 0xFF;
+        if (i == 14) {
+            if (ch != 46) { return 0; }                      # '.'
+        } elif (ch < 48 || ch > 57) {
+            return 0;
+        }
+        i += 1;
+    }
+    if (n == 16) { return 0; }                               # '.' and no digits
+    if (n > 16 && load8(v + n - 2) == 48) { return 0; }
+    var mon = _ts_2d(v + 4);
+    var day = _ts_2d(v + 6);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31) { return 0; }
+    if (_ts_2d(v + 8) > 23 || _ts_2d(v + 10) > 59) { return 0; }
+    if (_ts_2d(v + 12) > 60) { return 0; }                   # 60: a leap second
+    return 1;
+}
+
+fn _ts_2d(p) { return (load8(p) - 48) * 10 + load8(p + 1) - 48; }
+
+# Walk TSTInfo's content in [p, end) into `t`. Returns 1, or 0 on anything else.
+fn _ts_walk_tst_info(p, end, t) {
+    var ver, p1 = _ts_take(p, end, DER_INTEGER);
+    if (p1 == 0 || p1 - ver != 1) { return 0; }
+    if (load8(ver) != 1) { return 0; }
+    var pol, p2 = _ts_take(p1, end, DER_OID);
+    if (p2 == 0) { return 0; }
+
+    var mi, p3 = _ts_take(p2, end, DER_SEQUENCE);
+    if (p3 == 0) { return 0; }
+    var ai, h0 = _ts_take(mi, p3, DER_SEQUENCE);
+    if (h0 == 0) { return 0; }
+    var alg = _ts_hash_alg(ai, h0);
+    if (alg < 0) { return 0; }
+    var hv, h1 = _ts_take(h0, p3, DER_OCTET_STRING);
+    if (h1 == 0 || h1 != p3) { return 0; }
+    if (h1 - hv != ts_hash_len(alg)) { return 0; }
+    _tst_set_alg(t, alg);
+    _tst_set_hash(t, hv);
+
+    var sn, p4 = _ts_take(p3, end, DER_INTEGER);
+    if (p4 == 0 || p4 == sn) { return 0; }
+    _tst_set_serial(t, sn);
+    _tst_set_serial_len(t, p4 - sn);
+
+    var gt, p5 = _ts_take(p4, end, DER_GENERALIZED_TIME);
+    if (p5 == 0) { return 0; }
+    if (_ts_time_ok(gt, p5) == 0) { return 0; }
+    _tst_set_time(t, gt);
+    _tst_set_time_len(t, p5 - gt);
+
+    var q = _ts_skip_opt(p5, end, DER_SEQUENCE);             # accuracy
+    if (q == 0) { return 0; }
+    q = _ts_skip_opt(q, end, DER_BOOLEAN);                   # ordering
+    if (q == 0) { return 0; }
+    _tst_set_nonce(t, 0);
+    _tst_set_nonce_len(t, 0);
+    if (_ts_peek(q, end) == DER_INTEGER) {
+        var nv, na = _ts_take(q, end, DER_INTEGER);
+        if (na == 0 || na == nv) { return 0; }
+        _tst_set_nonce(t, nv);
+        _tst_set_nonce_len(t, na - nv);
+        q = na;
+    }
+    q = _ts_skip_opt(q, end, DER_CONTEXT_0);                 # tsa
+    if (q == 0) { return 0; }
+    q = _ts_skip_opt(q, end, DER_CONTEXT_1);                 # extensions
+    if (q != end) { return 0; }
+    return 1;
+}
+
+# Walk the token in [p, end) down to its TSTInfo, into `t`. Returns 1 or 0.
+fn _ts_walk_token(p, end, t) {
+    var ci, ci_end = _ts_take(p, end, DER_SEQUENCE);
+    if (ci_end == 0 || ci_end != end) { return 0; }
+    var co, c1 = _ts_take(ci, ci_end, DER_OID);
+    if (c1 == 0) { return 0; }
+    if (_ts_is(co, c1, _TS_OID_SIGNED_DATA, 9) == 0) { return 0; }
+    var ex, ex_end = _ts_take(c1, ci_end, DER_CONTEXT_0);
+    if (ex_end == 0 || ex_end != ci_end) { return 0; }
+    var sd, sd_end = _ts_take(ex, ex_end, DER_SEQUENCE);
+    if (sd_end == 0 || sd_end != ex_end) { return 0; }
+
+    var vv, s1 = _ts_take(sd, sd_end, DER_INTEGER);
+    if (s1 == 0) { return 0; }
+    var da, s2 = _ts_take(s1, sd_end, DER_SET);
+    if (s2 == 0) { return 0; }
+    var ec, s3 = _ts_take(s2, sd_end, DER_SEQUENCE);
+    if (s3 == 0) { return 0; }
+    # certificates, crls, then at least one SignerInfo, then the end.
+    var q = _ts_skip_opt(s3, sd_end, DER_CONTEXT_0);
+    if (q == 0) { return 0; }
+    q = _ts_skip_opt(q, sd_end, DER_CONTEXT_1);
+    if (q == 0) { return 0; }
+    var si, si_end = _ts_take(q, sd_end, DER_SET);
+    if (si_end == 0 || si_end != sd_end || si == si_end) { return 0; }
+
+    var eo, e1 = _ts_take(ec, s3, DER_OID);
+    if (e1 == 0) { return 0; }
+    if (_ts_is(eo, e1, _TS_OID_TST_INFO, 11) == 0) { return 0; }
+    var ew, ew_end = _ts_take(e1, s3, DER_CONTEXT_0);
+    if (ew_end == 0 || ew_end != s3) { return 0; }
+    var os, os_end = _ts_take(ew, ew_end, DER_OCTET_STRING);
+    if (os_end == 0 || os_end != ew_end) { return 0; }
+    var ti, ti_end = _ts_take(os, os_end, DER_SEQUENCE);
+    if (ti_end == 0 || ti_end != os_end) { return 0; }
+    return _ts_walk_tst_info(ti, ti_end, t);
+}
+
+# Decode the hex token `token_hex` into a freelist buffer and walk it into `t`.
+# Returns the buffer, which the caller frees once it is done with `t`, or 0.
+fn _ts_open_token(token_hex, t) {
+    if (token_hex == 0) { return 0; }
+    var hl = str_len(token_hex);
+    if (hl < 2) { return 0; }
+    var der = fl_alloc(hl / 2);
+    if (der == 0) { return 0; }
+    if (hex_decode_into(str_data(token_hex), hl, der) == 1) {
+        if (_ts_walk_token(der, der + hl / 2, t) == 1) { return der; }
+    }
+    fl_free(der);
+    return 0;
+}
+
+# What a token says. ⚠ What it SAYS: the TSA's signature is not checked.
+#   hash_alg  a TsHashAlg           gen_time  the TSA's time, RFC 3339 in UTC,
+#   hash      hex Str                         with the token's own fraction if any
+#   serial    hex Str               nonce     hex Str, 0 when absent
+# serial and nonce are values: hex without leading zero bytes. Compare a nonce with
+# ts_attestation_for_request rather than as text.
+#derive(accessors)
+struct ts_token_info { hash_alg; hash; serial; gen_time; nonce; }
+
+# The value of the INTEGER content at `v` in hex, without leading zero bytes.
+fn _ts_int_hex(v, n) {
+    while (n > 1 && (load8(v) & 0xFF) == 0) {
+        v += 1;
+        n -= 1;
+    }
+    return hex_encode_str(v, n);
+}
+
+# "20261222052126.65Z" as "2026-12-22T05:21:26.65Z".
+fn _ts_time_str(v, n) {
+    var out = alloc(n + 6);
+    memcpy(out, v, 4);
+    store8(out + 4, 45);
+    memcpy(out + 5, v + 4, 2);
+    store8(out + 7, 45);
+    memcpy(out + 8, v + 6, 2);
+    store8(out + 10, 84);
+    memcpy(out + 11, v + 8, 2);
+    store8(out + 13, 58);
+    memcpy(out + 14, v + 10, 2);
+    store8(out + 16, 58);
+    memcpy(out + 17, v + 12, n - 12);
+    store8(out + n + 5, 0);
+    return str_new(out, n + 5);
+}
+
+# Parse the hex token of a ts_response or ts_attestation. Returns a ts_token_info
+# (fl_alloc'd), or 0 when it is not a well-formed token over SHA-256, 384 or 512.
+fn ts_token_info_parse(token_hex) {
+    var tb[64];
+    var der = _ts_open_token(token_hex, &tb);
+    if (der == 0) { return 0; }
+    var info = fl_alloc(40);
+    var alg = _tst_alg(&tb);
+    ts_token_info_set_hash_alg(info, alg);
+    ts_token_info_set_hash(info, hex_encode_str(_tst_hash(&tb), ts_hash_len(alg)));
+    ts_token_info_set_serial(info, _ts_int_hex(_tst_serial(&tb), _tst_serial_len(&tb)));
+    ts_token_info_set_gen_time(info, _ts_time_str(_tst_time(&tb), _tst_time_len(&tb)));
+    ts_token_info_set_nonce(info, 0);
+    if (_tst_nonce(&tb) != 0) {
+        ts_token_info_set_nonce(info, _ts_int_hex(_tst_nonce(&tb), _tst_nonce_len(&tb)));
+    }
+    fl_free(der);
+    return info;
+}
+
+# 1 when `token_hex` is a token whose messageImprint is `hash` (hex) under
+# `algorithm`, and, unless `nonce_hex` is 0, whose nonce is that one. Otherwise 0,
+# with the reason logged. Allocates nothing that outlives it.
+fn _ts_token_binds(token_hex, hash, algorithm, nonce_hex) {
+    var want[64];
+    var n = ts_hash_len(algorithm);
+    if (hash == 0 || n == 0 || str_len(hash) != n * 2) {
+        sakshi_error("timestamping: hash is not the algorithm's size", 46);
+        return 0;
+    }
+    if (hex_decode_into(str_data(hash), n * 2, &want) == 0) {
+        sakshi_error("timestamping: hash is not hex", 29);
+        return 0;
+    }
+    var tb[64];
+    var der = _ts_open_token(token_hex, &tb);
+    if (der == 0) {
+        sakshi_error("timestamping: token does not parse", 34);
+        return 0;
+    }
+    var ok = 0;
+    if (_tst_alg(&tb) != algorithm) {
+        sakshi_error("timestamping: token is over another algorithm", 45);
+    } elif (ct_eq_bytes_lens(_tst_hash(&tb), n, &want, n) == 0) {
+        sakshi_error("timestamping: token is for another hash", 39);
+    } else {
+        ok = 1;
+    }
+    if (ok == 1 && nonce_hex != 0) {
+        var ni[33];
+        var nl = _ts_nonce_int(nonce_hex, &ni);
+        ok = 0;
+        if (nl != 0 && _tst_nonce(&tb) != 0) {
+            ok = ct_eq_bytes_lens(_tst_nonce(&tb), _tst_nonce_len(&tb), &ni, nl);
+        }
+        if (ok == 0) {
+            sakshi_error("timestamping: token does not echo the nonce", 43);
+        }
+    }
+    fl_free(der);
+    return ok;
+}
+
+# ================================================================
 # TimestampAttestation — generated accessors:
 #   ts_attestation_hash, ts_attestation_subject, ts_attestation_algorithm,
 #   ts_attestation_token, ts_attestation_tsa_url, ts_attestation_created_at
@@ -421,24 +749,41 @@ fn ts_response_from_der(data, data_len) {
 #derive(accessors)
 struct ts_attestation { hash; subject; algorithm; token; tsa_url; created_at; }
 
-# Build an attestation from a TSA response.
+# Build an attestation from a TSA response, or 0 when the response does not
+# attest `hash`.
 #
 # ⚠ SCOPE OF VERIFICATION — read this before relying on the result.
 # libro checks that the response is well-formed DER, that its PKIStatus is
-# granted, and that a token is present. It does NOT verify the TSA's CMS
-# signature over the token, and it does NOT yet parse TSTInfo (roadmap 2.12.0)
-# to confirm the token's messageImprint matches `hash` or that the nonce echoes
-# the request.
-# So an attestation proves "a syntactically valid granted response was
-# obtained", not "a trusted TSA attested to THIS hash at THAT time" — and a
-# genuine response for one hash can still be presented alongside another.
-# Full token verification needs CMS/PKCS#7 signature checking against a TSA
-# certificate chain, which belongs in sigil; tracked on the roadmap.
+# granted, and (2.12.0) that the token's TSTInfo parses and its messageImprint
+# is `hash` under `algorithm`. A genuine response for another hash is refused.
+# It does NOT verify the TSA's CMS signature over the token. Anyone can write a
+# token that says anything, so an attestation proves "this token names this
+# hash", not "a trusted TSA attested to it at that time". That needs the
+# signature checked against a TSA certificate chain; tracked on the roadmap.
+#
+# This form has no request to compare with, so it cannot check the nonce. Use
+# ts_attestation_for_request when the request is at hand.
+#
+# `created_at` is libro's clock. The TSA's time is in the token:
+# ts_token_info_gen_time(ts_token_info_parse(ts_attestation_token(a))).
 #
 # 2.8.11 tightened the syntactic half: the DER tags are now checked (junk no
 # longer parses as a granted PKIStatusInfo) and a granted response with no
 # token is rejected instead of yielding an attestation with a null token.
 fn ts_attestation_new(hash, subject, algorithm, response) {
+    return _ts_attest(hash, subject, algorithm, 0, response);
+}
+
+# Build an attestation for the hash and algorithm `req` asked about. The token
+# must also echo the request's nonce, when it has one: a response replayed from an
+# earlier request for the same hash is refused. RFC 3161 §2.4.2. 2.12.0.
+fn ts_attestation_for_request(req, subject, response) {
+    if (req == 0) { return 0; }
+    return _ts_attest(ts_request_hash(req), subject, ts_request_hash_alg(req),
+      ts_request_nonce(req), response);
+}
+
+fn _ts_attest(hash, subject, algorithm, nonce_hex, response) {
     if (response == 0) { return 0; }
     if (ts_status_is_granted(ts_response_status(response)) == 0) {
         return 0;
@@ -448,11 +793,12 @@ fn ts_attestation_new(hash, subject, algorithm, response) {
         sakshi_error("timestamping: granted response carries no token", 47);
         return 0;
     }
+    if (_ts_token_binds(tok, hash, algorithm, nonce_hex) == 0) { return 0; }
     var a = fl_alloc(48);
     store64(a, hash);
     store64(a + 8, subject);
     store64(a + 16, algorithm);
-    store64(a + 24, ts_response_token(response));
+    store64(a + 24, tok);
     store64(a + 32, 0);
     store64(a + 40, timestamp_rfc3339(get_epoch_secs()));
     return a;
@@ -462,6 +808,12 @@ fn ts_attestation_for_merkle_root(tree, response) {
     return ts_attestation_new(merkle_tree_root(tree), TS_MERKLE_ROOT, TS_SHA256, response);
 }
 
+# 1 when `a` attests `hash`: the hash it records, and (2.12.0) the one its token
+# names. It compared the recorded hash only, so an attestation rebuilt from
+# storage with another token still answered 1.
 fn ts_attestation_verify_hash(a, hash) {
-    return constant_time_eq_str(load64(a), hash);
+    if (a == 0 || hash == 0) { return 0; }
+    if (load64(a) == 0) { return 0; }
+    if (constant_time_eq_str(load64(a), hash) == 0) { return 0; }
+    return _ts_token_binds(load64(a + 24), hash, load64(a + 16), 0);
 }

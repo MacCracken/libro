@@ -4,12 +4,12 @@ Forward work only. Release detail lives in
 [CHANGELOG.md](../../CHANGELOG.md); doc currency lives in
 [`doc-health.md`](../doc-health.md).
 
-**Current release: 2.11.4** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
+**Current release: 2.12.0** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
 
 Every open item has a target version:
 
 - **2.11.x patches**: documentation, test hygiene and dependency tracking. No API change.
-- **2.12.0 – 2.17.0**: one theme per minor.
+- **2.13.0 – 2.17.0**: one theme per minor.
 - **2.x.x**: items blocked upstream. Each names its unblocker.
 
 The items were collected from this file, the four audit reports, the CHANGELOG's deferrals
@@ -39,21 +39,6 @@ Patch releases as upstream lands.
   per-statement recovery probe costs libro +5–7% on `patra_append_50_*` (2.11.0
   CHANGELOG). 1.16.1–1.16.6 do not change it (2.11.1's A/B: −1.2% / −2.0%, ranges
   overlapping). The fix is on patra's roadmap.
-
-## 2.12.0 — Timestamp binding
-
-- [ ] **Bind an RFC 3161 token to the hash it claims to attest.** This is the half of
-  the 2.8.11 audit's open finding that needs no upstream work. Today `ts_attestation_new`
-  checks DER shape, a granted PKIStatus and a token's presence, and it "does NOT yet parse
-  TSTInfo". So a genuine response for one hash can be presented alongside another. Three
-  checks close that:
-  - parse the token's TSTInfo eContent;
-  - require `messageImprint` to equal the attested hash, under the stated algorithm;
-  - require the nonce to echo the request's.
-
-  This is DER parsing libro already does. It does not authenticate the TSA; that is the
-  CMS-signature half under 2.x.x. Update `ts_attestation_new`'s scope comment, the threat
-  model and standards-mapping to the new boundary.
 
 ## 2.13.0 — Allocation
 
@@ -153,8 +138,8 @@ first. Through 2.8.12 every preimage change broke every existing chain at once (
   finding. **Unblocker: sigil, landed in 3.14.3**, which ships a public `cms_verify` and
   names libro as its consumer: beside `dist/sigil-mldsa.cyr`, the source modules `sha384`,
   `bignum`, `ecdsa_p384`, `ec_ct`, `ecdsa_p256`, `x509`, `rsa` and `cms`, about 200 KB.
-  Not yet placed in a minor. The TSTInfo binding
-  above (2.12.0) does not depend on it. The x509/RSA path is what made `build/libro`
+  Not yet placed in a minor. 2.12.0 did the other half: the token must name the attested
+  hash and echo the nonce, but anyone can still write such a token. The x509/RSA path is what made `build/libro`
   ~14 MB at 2.8.0 (quirk #9), so this belongs behind an opt-in feature, like `tpm`.
 - [ ] **FIPS 140-3.** sigil is not a validated module (standards-mapping :164-176,
   POA&M). **Unblocker: sigil.**
