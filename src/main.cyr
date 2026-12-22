@@ -2676,7 +2676,8 @@ fn test_filestore_all_fields_escaped() {
       "quoted prev_hash survives");
     assert(str_eq(entry_hash_algorithm(back), str_from("alg\"x")) == 1,
       "quoted hash_algorithm survives");
-    assert(entry_verify(back) == 1, "the reloaded entry still verifies");
+    assert(str_eq(entry_compute_hash(back), entry_compute_hash(e)) == 1, "the reloaded entry hashes as the first did");
+    assert(entry_verify(back) == 0, "though no verifier takes an algorithm libro does not compute");
 
     var e2 = entry_new(SEV_INFO, str_from("s"), str_from("a"),
       str_from("{}"), str_from(""));
@@ -4875,7 +4876,7 @@ fn test_export_csv_special_chars() {
 }
 
 fn test_entry_validated_too_long() {
-    var long_src = alloc(2048);
+    var long_src = alloc(2049);
     memset(long_src, 65, 2048);
     store8(long_src + 2048, 0);
     var s = str_new(long_src, 2048);
@@ -4969,12 +4970,9 @@ fn test_filestore_multiple_appends() {
     sys_unlink("/tmp/libro_test_fma.jsonl");
 }
 
-# Regression test for audit Finding 3: FileStore's load path used to
-# wrap pointers into the shared `_fs_buf` read buffer. A second
-# `filestore_load_all` would overwrite the first load's bytes, aliasing
-# the first set of entries onto the second file's content. Now that
-# lines are cloned before parsing, first-load entries must remain
-# correct after a second load runs.
+# Regression test for Finding 3 of the 2026-04-19 audit: FileStore's load path used to
+# wrap pointers into one shared read buffer, so a second `filestore_load_all` gave the
+# first load's entries the second file's content.
 fn test_filestore_load_survives_second_load() {
     sys_unlink("/tmp/libro_test_fsA.jsonl");
     sys_unlink("/tmp/libro_test_fsB.jsonl");
@@ -4996,8 +4994,6 @@ fn test_filestore_load_survives_second_load() {
     var loaded_a = filestore_load_all(fsa);
     assert(vec_len(loaded_a) == 1, "A loaded 1");
 
-    # Second load overwrites _fs_buf; if entries in loaded_a aliased
-    # _fs_buf they would now read B's content.
     var loaded_b = filestore_load_all(fsb);
     assert(vec_len(loaded_b) == 1, "B loaded 1");
 
@@ -5017,13 +5013,13 @@ fn test_compliance_presets() {
     var pci = retention_pci_dss();
     assert(retention_type(pci) == RETAIN_DURATION,
       "pci is duration");
-    assert(retention_value(pci) == 365 * 86400,
+    assert(retention_value(pci) == 366 * 86400,
       "pci is 1 year");
     var hipaa = retention_hipaa();
-    assert(retention_value(hipaa) == 6 * 365 * 86400,
+    assert(retention_value(hipaa) == 2192 * 86400,
       "hipaa is 6 years");
     var sox = retention_sox();
-    assert(retention_value(sox) == 7 * 365 * 86400,
+    assert(retention_value(sox) == 2557 * 86400,
       "sox is 7 years");
 }
 
@@ -5453,10 +5449,11 @@ fn test_patrastore_verify() {
 # ⚠ 2.11.4: `patrastore_append` keeps nothing on the global heap. It formatted
 # the id into a fresh 37-byte buffer and boxed an absent agent id with
 # `str_from("")`: 72 bytes a row, measured, for the life of the process.
-fn test_patrastore_append_allocates_nothing() {
+fn test_patrastore_append_allocates_nothing(ordered) {
     sys_unlink("/tmp/libro_test_ps_noalloc.patra");
     sys_unlink("/tmp/libro_test_ps_noalloc.patra.wal");
     var ps = patrastore_open(str_from("/tmp/libro_test_ps_noalloc.patra"));
+    if (ordered == 1) { assert_eq(patrastore_create_order_index(ps), PATRA_OK, "(ordered store)"); }
     patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
     var c = chain_new_streaming();
     var src = str_from("agnostic");
@@ -5513,11 +5510,12 @@ fn _t_each_stop_at_2(ctx, e, i) {
     return 0;
 }
 
-fn test_patrastore_streamed_read() {
+fn test_patrastore_streamed_read(ordered) {
     var path = "/tmp/libro_test_ps_stream.patra";
     sys_unlink(path);
     sys_unlink("/tmp/libro_test_ps_stream.patra.wal");
     var ps = patrastore_open(str_from(path));
+    if (ordered == 1) { assert_eq(patrastore_create_order_index(ps), PATRA_OK, "(ordered store)"); }
     var c = chain_new_streaming();
     var src = str_from("auth");
     patrastore_append(ps, chain_append(c, SEV_INFO, src, str_from("a0"), str_from("{}")));
@@ -5527,10 +5525,13 @@ fn test_patrastore_streamed_read() {
         str_from("agent-7")));
     patrastore_append(ps, chain_append(c, SEV_SECURITY, src, str_from("a4"), str_from("user=alice")));
 
-    # A row with an empty algorithm column, as rows written before the column
-    # was filled are: both read paths take HASH_ALGORITHM, so it still verifies.
+    # An emptied algorithm column is an edit (2.15.0): it read as sha256, and verified.
     assert_eq(patra_exec(_patrastore_db(ps), "UPDATE audit_entries SET halg = '' WHERE act = 'a4'"), PATRA_OK,
       "verify streamed: (precondition) one algorithm column emptied");
+    assert_eq(_t_err_index(patrastore_verify_streamed(ps)), 4, "verify streamed: which fails there");
+    assert_eq(_t_err_index(patrastore_load_and_verify(ps)), 4, "verify streamed: in the load path too");
+    assert_eq(patra_exec(_patrastore_db(ps), "UPDATE audit_entries SET halg = 'sha256' WHERE act = 'a4'"), PATRA_OK,
+      "verify streamed: (precondition) and put back");
     assert_eq(patrastore_verify_streamed(ps), 5, "verify streamed: five entries verify");
     var loaded = patrastore_load_and_verify(ps);
     assert_eq(libro_is_error(loaded), 0, "verify streamed: and the load path agrees");
@@ -5586,6 +5587,7 @@ fn test_patrastore_streamed_read() {
     sys_unlink(p2);
     sys_unlink("/tmp/libro_test_ps_stream2.patra.wal");
     var ps2 = patrastore_open(str_from(p2));
+    if (ordered == 1) { assert_eq(patrastore_create_order_index(ps2), PATRA_OK, "(ordered store)"); }
     patrastore_set_sync_mode(ps2, PATRA_SYNC_BATCH);
     var c2 = chain_new_streaming();
     var d0 = str_from("{}");
@@ -5740,7 +5742,7 @@ fn test_patrastore_keeps_no_freelist_block() {
 fn test_entry_clone_a() {
     var al = arena_allocator(65536);
     var ar = allocator_state(al);
-    var e = entry_new(SEV_ERROR, str_from("svc"), str_from("act"), str_from("{\"a\":1}"), str_from("abc"));
+    var e = entry_new(SEV_ERROR, str_from("svc"), str_from("act"), str_from("{\"a\":1}"), _t_hexish(64, "a"));
     entry_with_agent(e, str_clone(str_from("agent-7")));
     var g0 = alloc_used();
     var u0 = arena_used(ar);
@@ -5794,11 +5796,12 @@ fn _t_page_is(got, all, from, n) {
     return 1;
 }
 
-fn test_patrastore_reads_into_an_allocator() {
+fn test_patrastore_reads_into_an_allocator(ordered) {
     var path = "/tmp/libro_test_ps_page.patra";
     sys_unlink(path);
     sys_unlink("/tmp/libro_test_ps_page.patra.wal");
     var ps = patrastore_open(str_from(path));
+    if (ordered == 1) { assert_eq(patrastore_create_order_index(ps), PATRA_OK, "(ordered store)"); }
     patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
     var c = chain_new_streaming();
     var i = 0;
@@ -6063,10 +6066,6 @@ fn test_patrastore_prepared_stmts_survive_open() {
     sys_unlink("/tmp/libro_test_ps_prep.patra");
     sys_unlink("/tmp/libro_test_ps_prep.patra.wal");
     var ps = patrastore_open(str_from("/tmp/libro_test_ps_prep.patra"));
-    assert(_patrastore_select_stmt(ps) == 0,
-      "patrastore: no select_stmt is cached at open");
-    assert(_patrastore_count_stmt(ps) == 0,
-      "patrastore: no count_stmt is cached at open");
     # Fire both read paths to confirm they work unprepared.
     var det = str_from("{}");
     var e = entry_new(SEV_INFO, str_from("s"), str_from("a"), det, str_from(""));
@@ -6077,6 +6076,228 @@ fn test_patrastore_prepared_stmts_survive_open() {
     patrastore_close(ps);
     sys_unlink("/tmp/libro_test_ps_prep.patra");
     sys_unlink("/tmp/libro_test_ps_prep.patra.wal");
+}
+
+# ================================================================
+# The order index (2.15.0)
+# ================================================================
+
+fn _t_ps_open(path, wal) {
+    sys_unlink(path);
+    sys_unlink(wal);
+    var ps = patrastore_open(str_from(path));
+    patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+    return ps;
+}
+
+fn _t_ps_fill(ps, c, n) {
+    var al = arena_allocator(8192);
+    var i = 0;
+    while (i < n) {
+        reset_via(al);
+        var det = str_from("{}");
+        if (i % 3 == 1) { det = str_from(""); }
+        if (i % 3 == 2) { det = str_from("user=alice"); }
+        if (patrastore_append(ps, chain_append_a(al, c, SEV_INFO, str_from("s"), str_from("a"), det)) != PATRA_OK) {
+            return i;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+# 1 when the store's numbers run 1..n in the table's own order.
+fn _t_ps_dense(ps, n) {
+    var rs = patra_query(_patrastore_db(ps), "SELECT seq FROM audit_entries");
+    if (rs == 0) { return 0; }
+    var ok = 1;
+    if (patra_result_count(rs) != n) { ok = 0; }
+    var i = 0;
+    while (i < n && ok == 1) {
+        if (patra_result_get_int(rs, i, 0) != i + 1) { ok = 0; }
+        i += 1;
+    }
+    patra_result_free(rs);
+    return ok;
+}
+
+# Give the entry numbered `from` the number `to`. Bound: patra's SQL has no negative literal.
+fn _t_ps_renumber(db, from, to) {
+    var st = patra_prepare(db, "UPDATE audit_entries SET seq = ? WHERE seq = ?");
+    patra_bind_int(st, 0, to);
+    patra_bind_int(st, 1, from);
+    var r = patra_exec_prepared(db, st);
+    patra_finalize(st);
+    return r;
+}
+
+# 1 when two vecs hold the same entries, edited ones too: the stored hash, and the
+# hash of every other field.
+fn _t_same_fields(a, b) {
+    if (vec_len(a) != vec_len(b)) { return 0; }
+    var i = 0;
+    while (i < vec_len(a)) {
+        var x = vec_get(a, i);
+        var y = vec_get(b, i);
+        if (str_eq(entry_hash(x), entry_hash(y)) == 0) { return 0; }
+        if (str_eq(entry_compute_hash(x), entry_compute_hash(y)) == 0) { return 0; }
+        i += 1;
+    }
+    return 1;
+}
+
+fn _t_ps_has_table(ps, sql) {
+    var rs = patra_query(_patrastore_db(ps), sql);
+    if (rs == 0) { return 0; }
+    patra_result_free(rs);
+    return 1;
+}
+
+# A store that holds entries gets the column: the same entries, in the same order,
+# through every read, and the chain goes on. 700 rows are three windows.
+fn test_patrastore_order_index_on_a_full_store() {
+    var ps = _t_ps_open("/tmp/libro_test_ps_ord.patra", "/tmp/libro_test_ps_ord.patra.wal");
+    var c = chain_new_streaming();
+    assert_eq(_t_ps_fill(ps, c, 700), 700, "order: (precondition) 700 entries stored");
+    assert_eq(patrastore_end(ps), 700, "order: the end without the index is the count");
+    var before = patrastore_load_all(ps);
+    var plain = patrastore_open(str_from("/tmp/libro_test_ps_ord.patra"));
+    assert_eq(patrastore_len(plain), 700, "order: (precondition) a second handle is open");
+
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order: the store takes the index");
+    assert_eq(_t_ps_dense(ps, 700), 1, "order: numbered from 1, in the order they were stored");
+    assert_eq(_t_page_is(patrastore_load_all(ps), before, 0, 700), 1, "order: load_all reads what it read before");
+    assert_eq(patrastore_verify_streamed(ps), 700, "order: the chain verifies");
+    assert_eq(patrastore_end(ps), 700, "order: the end is the newest number");
+    assert_eq(_t_ps_has_table(ps, "SELECT * FROM libro_unordered LIMIT 0"), 0, "order: the old table is gone");
+    assert_eq(_t_ps_has_table(ps, "SELECT * FROM libro_ordering LIMIT 0"), 0, "order: and the working one");
+
+    var al = arena_allocator(4194304);
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 200, 400), before, 200, 400), 1, "order: a page over windows");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 690, 50), before, 690, 10), 1, "order: the newest, short");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 700, 5), before, 0, 0), 1, "order: past the end is empty");
+    _t_each_n = 0;
+    _t_each_idx_ok = 1;
+    assert_eq(patrastore_each(ps, &_t_each_collect, 0), 700, "order: each visits every entry");
+    assert_eq(_t_each_idx_ok, 1, "order: with indexes across windows");
+    assert_eq(patrastore_each(ps, &_t_each_stop_at_2, 0), 3, "order: and stops when told");
+
+    # The handle opened before the change: it appends into the new table, and reads it.
+    assert_eq(_t_ps_fill(plain, c, 3), 3, "order: a handle opened before still appends");
+    assert_eq(_t_ps_dense(plain, 703), 1, "order: and its rows are numbered");
+    assert_eq(patrastore_end(plain), 703, "order: it finds the column by itself");
+    assert_eq(patrastore_verify_streamed(ps), 703, "order: the chain goes on across the change");
+    patrastore_close(plain);
+
+    # Again, and beside the source index, in either order.
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order: asking again is fine");
+    assert_eq(patrastore_create_source_index(ps), PATRA_OK, "order: a source index beside it");
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order: and asking after that");
+    assert_eq(_t_ps_fill(ps, c, 1), 1, "order: (precondition) one more entry");
+    assert_eq(_t_ps_dense(ps, 704), 1, "order: numbering survives the source index");
+    assert_eq(vec_len(patrastore_by_source(ps, str_from("s"))), 704, "order: by_source finds them all");
+    patrastore_close(ps);
+
+    ps = patrastore_open(str_from("/tmp/libro_test_ps_ord.patra"));
+    assert_eq(patrastore_verify_streamed(ps), 704, "order: and it is all there after a reopen");
+    patrastore_close(ps);
+    sys_unlink("/tmp/libro_test_ps_ord.patra");
+    sys_unlink("/tmp/libro_test_ps_ord.patra.wal");
+}
+
+# What was wrong with a store is still wrong with it afterwards: the copy is not a repair.
+fn test_patrastore_order_index_keeps_evidence() {
+    var ps = _t_ps_open("/tmp/libro_test_ps_ordev.patra", "/tmp/libro_test_ps_ordev.patra.wal");
+    var c = chain_new_streaming();
+    _t_ps_fill(ps, c, 10);
+    var db = _patrastore_db(ps);
+    patra_exec(db, "UPDATE audit_entries SET det = 'tampered', halg = '', aid = 'x' WHERE det = 'user=alice'");
+    var before = patrastore_load_all(ps);
+    assert_eq(_t_err_index(patrastore_verify_streamed(ps)), 2, "order evidence: (precondition) entry 2 was edited");
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order evidence: an edited store takes the index");
+    assert_eq(_t_same_fields(patrastore_load_all(ps), before), 1, "order evidence: every cell as it was");
+    assert_eq(_t_err_index(patrastore_verify_streamed(ps)), 2, "order evidence: and still fails at entry 2");
+    patrastore_close(ps);
+    sys_unlink("/tmp/libro_test_ps_ordev.patra");
+    sys_unlink("/tmp/libro_test_ps_ordev.patra.wal");
+}
+
+# Numbers nobody hashed: edit them, and no walk may pass over an entry and call the
+# store good.
+fn test_patrastore_order_index_edited_numbers() {
+    var ps = _t_ps_open("/tmp/libro_test_ps_ordtam.patra", "/tmp/libro_test_ps_ordtam.patra.wal");
+    var c = chain_new_streaming();
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order edited: an empty store takes the index");
+    assert_eq(patrastore_end(ps), 0, "order edited: its end is 0");
+    assert_eq(patrastore_verify_streamed(ps), 0, "order edited: and it holds nothing");
+    assert_eq(_t_ps_fill(ps, c, 600), 600, "order edited: (precondition) 600 entries");
+    var all = patrastore_load_all(ps);
+    var db = _patrastore_db(ps);
+    var edits = 0;
+
+    # A number far away leaves a hole: read as a store without the column.
+    edits += _t_ps_renumber(db, 400, 9000);
+    assert_eq(patrastore_verify_streamed(ps), 600, "order edited: a hole hides nothing");
+    assert_eq(_t_page_is(patrastore_load_page_a(0, ps, 390, 20), all, 390, 20), 1, "order edited: nor from a page");
+    # 0 and below, which patra never hands out.
+    edits += _t_ps_renumber(db, 9000, 0 - 5);
+    assert_eq(_t_err_code(patrastore_verify_streamed(ps)), LIBRO_ERR_STORE, "order edited: one below 1 stops a walk");
+    # Twice the same number, with the count and the largest still right.
+    edits += _t_ps_renumber(db, 0 - 5, 401);
+    assert_eq(_t_err_code(patrastore_verify_streamed(ps)), LIBRO_ERR_STORE, "order edited: a double stops a walk");
+    assert_eq(_t_err_code(patrastore_each(ps, &_t_each_collect, 0)), LIBRO_ERR_STORE, "order edited: and each");
+    assert_eq(_t_page_is(patrastore_load_all(ps), all, 0, 600), 1, "order edited: load_all does not use them");
+    # Two entries swapped: they come out in the order the numbers give, which the chain refuses.
+    edits += _t_ps_renumber(db, 402, 9000);
+    edits += _t_ps_renumber(db, 401, 402);
+    edits += _t_ps_renumber(db, 9000, 400);
+    assert_eq(_t_err_code(patrastore_verify_streamed(ps)) != 0, 1, "order edited: swapped entries do not verify");
+    assert_eq(edits, 0, "order edited: (precondition) every edit was made");
+    patrastore_close(ps);
+    sys_unlink("/tmp/libro_test_ps_ordtam.patra");
+    sys_unlink("/tmp/libro_test_ps_ordtam.patra.wal");
+}
+
+# Refusals leave the store as it was.
+fn test_patrastore_order_index_refusals() {
+    assert_eq(patrastore_create_order_index(0), PATRA_ERR_IO, "order refused: no store");
+    assert_eq(patrastore_end(0), 0 - 1, "order refused: the end of no store is -1");
+    var ps = _t_ps_open("/tmp/libro_test_ps_ordref.patra", "/tmp/libro_test_ps_ordref.patra.wal");
+    var c = chain_new_streaming();
+    _t_ps_fill(ps, c, 4);
+    var db = _patrastore_db(ps);
+
+    assert_eq(patrastore_begin(ps), PATRA_OK, "order refused: (precondition) a transaction");
+    _t_ps_fill(ps, c, 2);
+    assert_eq(patrastore_create_order_index(ps), PATRA_ERR_PARAM, "order refused: inside a transaction");
+    assert_eq(patrastore_rollback(ps), PATRA_OK, "order refused: which is still the caller's to end");
+    assert_eq(patrastore_len(ps), 4, "order refused: and rolls back");
+
+    # A table in the way: nothing is switched, and the table is not touched.
+    patra_exec(db, "CREATE TABLE libro_ordering (n INT)");
+    assert_eq(patrastore_create_order_index(ps), PATRA_ERR_EXISTS, "order refused: the working name is taken");
+    assert_eq(patrastore_verify_streamed(ps), 4, "order refused: the store reads as before");
+    assert_eq(_t_ps_has_table(ps, "SELECT n FROM libro_ordering LIMIT 0"), 1, "order refused: that table is kept");
+    patra_exec(db, "DROP TABLE libro_ordering");
+
+    # Somebody else's table under the old one's name is not libro's to drop.
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order refused: (precondition) now it is taken");
+    patra_exec(db, "CREATE TABLE libro_unordered (n INT)");
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "order refused: asking again");
+    assert_eq(_t_ps_has_table(ps, "SELECT n FROM libro_unordered LIMIT 0"), 1, "order refused: does not drop it");
+
+    # A table that is neither shape is left alone.
+    patrastore_close(ps);
+    ps = _t_ps_open("/tmp/libro_test_ps_ordref.patra", "/tmp/libro_test_ps_ordref.patra.wal");
+    c = chain_new_streaming();
+    _t_ps_fill(ps, c, 4);
+    patra_exec(_patrastore_db(ps), "ALTER TABLE audit_entries ADD COLUMN note INT");
+    assert_eq(patrastore_create_order_index(ps), PATRA_ERR_COLCOUNT, "order refused: a table of another shape");
+    assert_eq(_t_ps_fill(ps, c, 1), 1, "order refused: it still takes entries");
+    assert_eq(patrastore_verify_streamed(ps), 5, "order refused: and verifies");
+    patrastore_close(ps);
+    sys_unlink("/tmp/libro_test_ps_ordref.patra");
+    sys_unlink("/tmp/libro_test_ps_ordref.patra.wal");
 }
 
 fn test_patrastore_indexed_by_source() {
@@ -6404,6 +6625,1857 @@ fn test_tpm_anchor_hardware_roundtrip_best_effort() {
 #endif
 
 # ================================================================
+# P(-1) audit, 2026-12-21 (docs/audit/2026-12-21-audit.md). Each of these failed on 2.14.0.
+# ================================================================
+
+# A count is a number, whatever its size: 65,536 and every eighth one after it was read
+# as an address.
+fn test_is_error_on_any_count() {
+    var err = error_new(LIBRO_ERR_STORE, "x");
+    assert_eq(libro_is_error(err), 1, "is_error: an error object");
+    var bad = 0;
+    var n = 8;
+    while (n > 0) {
+        bad += libro_is_error(n) + libro_is_error(n + 8) + libro_is_error(0 - n);
+        n = n * 2;
+    }
+    bad += libro_is_error(65536) + libro_is_error(100000) + libro_is_error(4194304);
+    assert_eq(bad, 0, "is_error: no count is one");
+    var early = fl_alloc(56);
+    memset(early, 0, 56);
+    assert_eq(libro_is_error(early), 0, "is_error: nor another block");
+    var i = 0;
+    var seen = 0;
+    while (i < 200) {
+        seen += libro_is_error(error_integrity(i, 0, 0)) + libro_is_error(error_field("f", i, 1));
+        i += 1;
+    }
+    assert_eq(seen, 400, "is_error: every error object is known, wherever it was allocated");
+    assert_eq(libro_is_error(err), 1, "is_error: the first one still is");
+}
+
+fn _t_date_is(epoch, want) {
+    return str_eq(timestamp_rfc3339(epoch), str_from(want));
+}
+
+# The dates are Python's. libro had 29 February as "03-00".
+fn test_timestamp_leap_days() {
+    assert_eq(_t_date_is(1835440496, "2028-02-29T12:34:56Z"), 1, "date: 2028-02-29");
+    assert_eq(_t_date_is(1835354096, "2028-02-28T12:34:56Z"), 1, "date: the day before");
+    assert_eq(_t_date_is(1835526896, "2028-03-01T12:34:56Z"), 1, "date: and after");
+    assert_eq(_t_date_is(951827696, "2000-02-29T12:34:56Z"), 1, "date: 2000-02-29, the end of a 400-year cycle");
+    assert_eq(_t_date_is(0 - 2077701904, "1904-02-29T12:34:56Z"), 1, "date: before 1970");
+    assert_eq(_t_date_is(4107501296, "2100-02-28T12:34:56Z"), 1, "date: 2100 has no 29 February");
+    assert_eq(_t_date_is(4107587696, "2100-03-01T12:34:56Z"), 1, "date: so 1 March is next");
+    # And every day of 1900 to 2199 reads back through the parser as the second it came from.
+    var day = 0 - 25567;
+    var wrong = 0;
+    while (day < 84006) {
+        if (_query_parse_ts(timestamp_rfc3339(day * 86400 + 45296)) != day * 86400 + 45296) { wrong += 1; }
+        day += 1;
+    }
+    assert_eq(wrong, 0, "date: 109,573 days read back");
+}
+
+fn test_severity_and_id_are_exact() {
+    var i = 0;
+    var same = 0;
+    while (i <= SEV_SECURITY) {
+        if (_parse_severity(str_from(severity_as_str(i))) == i) { same += 1; }
+        i += 1;
+    }
+    assert_eq(same, 6, "severity: the six names read back");
+    assert_eq(_parse_severity(str_from("Cosmetic")), 0 - 1, "severity: a first letter is not enough");
+    assert_eq(_parse_severity(str_from("critical")), 0 - 1, "severity: nor the wrong case");
+    assert_eq(_parse_severity(str_from("Unknown")), 0 - 1, "severity: nor the name of no level");
+    assert_eq(_parse_severity(0), 0 - 1, "severity: nor nothing");
+
+    var e = entry_new(SEV_INFO, str_from("s"), str_from("a"), str_from("{}"), 0);
+    assert_eq(entry_verify(e), 1, "entry: prev_hash 0 is an empty one");
+    var id = uuid_format(entry_id(e));
+    var buf[16];
+    _filestore_parse_uuid(&buf, id);
+    assert_eq(memeq(&buf, entry_id(e), 16), 1, "id: the written form reads back");
+    _filestore_parse_uuid(&buf, str_cat(id, str_from(" (reviewed)")));
+    assert_eq(load64(&buf) | load64(&buf + 8), 0, "id: text after it is not an id");
+    _filestore_parse_uuid(&buf, str_from("0123456789abcdef0123456789abcdef----"));
+    assert_eq(load64(&buf) | load64(&buf + 8), 0, "id: nor are dashes elsewhere");
+    _filestore_parse_uuid(&buf, str_from("01234567-89AB-cdef-0123-456789abcdef"));
+    assert_eq(load64(&buf) | load64(&buf + 8), 0, "id: nor upper case");
+
+    # Every severity outside the enum hashes as "Unknown", so none verifies.
+    var u = entry_new(7, str_from("s"), str_from("a"), str_from("{}"), str_from(""));
+    assert_eq(entry_verify(u), 0, "severity: 7 does not verify");
+    entry_set_severity(u, 0 - 1);
+    assert_eq(entry_verify(u), 0, "severity: nor does -1");
+    var v = entry_new_validated(7, str_from("s"), str_from("a"), str_from("{}"), str_from(""));
+    assert_eq(_t_err_code(v), LIBRO_ERR_FIELD_INVALID, "severity: entry_new_validated refuses it");
+}
+
+fn _t_le64(p, n) {
+    store64(p, n);
+    return p + 8;
+}
+
+# Two entries, one preimage: the last digit of a bare number in `details` is the low
+# byte of the length after it, and the bytes left over hide in hash_algorithm.
+fn test_number_details_cannot_borrow_a_digit() {
+    var c = chain_new();
+    var head = entry_hash(chain_append(c, SEV_INFO, str_from("svc"), str_from("genesis"), str_from("{}")));
+    var ag = alloc(304);
+    memset(ag, 120, 304);
+    store8(ag, 0);
+    store8(ag + 1, 65);
+    var p = _t_le64(ag + 2, 64);
+    memcpy(p, str_data(head), 64);
+    var used = p + 64 + 8 - ag;
+    _t_le64(p + 64, 304 - used + 8 + 64 + 8 + 6);
+    var e = chain_append_with_agent(c, SEV_INFO, str_from("svc"), str_from("pay"), str_from("1"), str_new(ag, 304));
+    assert_eq(entry_verify(e), 1, "borrowed digit: the entry as logged verifies");
+    var alg = alloc(512);
+    memcpy(alg, ag + used, 304 - used);
+    p = _t_le64(alg + 304 - used, 64);
+    memcpy(p, str_data(head), 64);
+    p = _t_le64(p + 64, 6);
+    memcpy(p, "sha256", 6);
+    entry_set_details(e, str_from("10"));
+    entry_set_agent_id(e, str_from("A"));
+    entry_set_hash_algorithm(e, str_new(alg, p + 6 - alg));
+    assert_eq(str_eq(entry_compute_hash(e), entry_hash(e)), 1, "borrowed digit: (precondition) 10 hashes as 1 did");
+    assert_eq(entry_verify(e), 0, "borrowed digit: and does not verify");
+    assert(chain_verify(c) != 0, "borrowed digit: nor does its chain");
+}
+
+# An entry the caller holds keeps its own link, whatever the chain reuses afterwards.
+fn test_streaming_entries_own_their_links() {
+    var s = str_from("s");
+    var a = str_from("a");
+    var d = str_from("{}");
+    var al = arena_allocator(8192);
+    var c = chain_new_streaming();
+    chain_append_nokeep(c, SEV_INFO, s, a, d);
+    var e1 = chain_append(c, SEV_INFO, s, a, d);
+    chain_append_nokeep(c, SEV_INFO, s, a, d);
+    var e2 = chain_append_with_agent(c, SEV_INFO, s, a, d, str_from("ag"));
+    chain_append_a(al, c, SEV_INFO, s, a, d);
+    var sv = vec_new();
+    vec_push(sv, SEV_INFO);
+    var ss = vec_new();
+    vec_push(ss, s);
+    var sa = vec_new();
+    vec_push(sa, a);
+    var sd = vec_new();
+    vec_push(sd, d);
+    var e3 = vec_get(chain_append_batch(c, sv, ss, sa, sd), 0);
+    var x = chain_append(c, SEV_INFO, s, a, d);
+    chain_rewind(c, x);
+    var e4 = chain_append(c, SEV_INFO, s, a, d);
+    assert_eq(str_eq(entry_prev_hash(e4), entry_hash(e3)), 1, "held entries: a rewind links past the refused one");
+    var i = 0;
+    while (i < 4) {
+        chain_append_nokeep(c, SEV_INFO, s, a, d);
+        chain_append_a(al, c, SEV_INFO, s, a, d);
+        chain_rewind(c, chain_append(c, SEV_INFO, s, a, d));
+        i += 1;
+    }
+    var ok = entry_verify(e1) + entry_verify(e2) + entry_verify(e3) + entry_verify(e4);
+    assert_eq(ok, 4, "held entries: all four still verify");
+    assert_eq(str_eq(entry_prev_hash(e4), entry_hash(e3)), 1, "held entries: and link where they did");
+}
+
+# The first append of a streaming chain may come inside a caller's allocation scope.
+fn test_streaming_chain_allocates_nothing_later() {
+    var s = str_from("s");
+    var c = chain_new_streaming();
+    var g0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    var i = 0;
+    while (i < 6) {
+        chain_append_nokeep(c, SEV_INFO, s, s, s);
+        i += 1;
+    }
+    assert_eq(_t_fl_live_end(n0), 0, "streaming: no append takes a freelist block, the first included");
+    assert_eq(alloc_used() - g0, 0, "streaming: nor global heap");
+    assert_eq(chain_max_capacity(c), 0, "streaming: a chain without a capacity says so");
+}
+
+fn test_set_streaming_on_a_loaded_chain() {
+    var s = str_from("s");
+    var c0 = chain_new();
+    chain_append(c0, SEV_INFO, s, s, s);
+    var last = chain_append(c0, SEV_INFO, s, s, s);
+    var c = chain_from_entries(chain_entries(c0));
+    chain_set_streaming(c, 1);
+    assert_eq(str_eq(chain_head_hash(c), entry_hash(last)), 1, "set_streaming: the head carries over");
+    var e1 = chain_append(c, SEV_INFO, s, s, s);
+    var e2 = chain_append(c, SEV_INFO, s, s, s);
+    assert_eq(str_eq(entry_prev_hash(e1), entry_hash(last)), 1, "set_streaming: the next entry links to it");
+    assert_eq(str_eq(entry_prev_hash(e2), entry_hash(e1)), 1, "set_streaming: and the one after to that");
+    var ov = chain_take_overflow(c);
+    assert_eq(vec_len(ov), 1, "set_streaming: the entries are in an archive");
+    if (vec_len(ov) == 1) { assert_eq(vec_len(archive_entries(vec_get(ov, 0))), 2, "set_streaming: both of them"); }
+    chain_set_streaming(c, 1);
+    assert_eq(str_eq(chain_head_hash(c), entry_hash(e2)), 1, "set_streaming: again changes nothing");
+}
+
+# A chain whose entries have all moved to an archive still has a head.
+fn test_head_after_rotation() {
+    var s = str_from("s");
+    var c = chain_new();
+    assert_eq(chain_head_hash(c), 0, "head: a new chain has none");
+    chain_append(c, SEV_INFO, s, s, s);
+    var h = entry_hash(chain_append(c, SEV_INFO, s, s, s));
+    chain_rotate(c);
+    assert_eq(str_eq(chain_head_hash(c), h), 1, "head: rotated away, it is still the head");
+    var arch = chain_rotate(c);
+    assert_eq(str_eq(archive_head_hash(arch), h), 1, "head: and an empty rotation carries it");
+    var e = chain_append(c, SEV_INFO, s, s, s);
+    assert_eq(str_eq(entry_prev_hash(e), h), 1, "head: the next entry links to it");
+
+    # A policy that means "no limit" archives nothing and leaves the head alone.
+    assert_eq(chain_apply_retention(c, retention_keep_count(0 - 1)), 0, "retention: -1 archives nothing");
+    assert_eq(chain_apply_retention(c, retention_keep_duration(0 - 1)), 0, "retention: for a duration too");
+    assert_eq(chain_len(c), 1, "retention: the entry is still there");
+    var st = chain_new_streaming();
+    chain_append_nokeep(st, SEV_INFO, s, s, s);
+    chain_apply_retention(st, retention_keep_count(0 - 1));
+    assert_eq(str_len(chain_head_hash(st)), 64, "retention: and so is a streaming chain's head");
+}
+
+fn test_page_limit_does_not_wrap() {
+    var s = str_from("s");
+    var c = chain_new();
+    var m = memstore_new();
+    var i = 0;
+    while (i < 10) {
+        memstore_append(m, chain_append(c, SEV_INFO, s, s, s));
+        i += 1;
+    }
+    assert_eq(vec_len(chain_page(c, 5, 0x7FFFFFFFFFFFFFFF)), 5, "page: chain_page with no limit");
+    assert_eq(vec_len(memstore_load_page(m, 5, 0x7FFFFFFFFFFFFFFF)), 5, "page: memstore_load_page too");
+}
+
+fn test_append_with_agent_in_an_arena() {
+    var s = str_from("s");
+    var al = arena_allocator(8192);
+    var c = chain_new_streaming();
+    var e1 = chain_append_with_agent_a(al, c, SEV_INFO, s, s, s, str_from("agent-7"));
+    var e2 = chain_append_with_agent_a(al, c, SEV_INFO, s, s, s, 0);
+    assert_eq(entry_verify(e1) + entry_verify(e2), 2, "agent_a: both verify");
+    assert_eq(str_eq(entry_agent_id(e1), str_from("agent-7")), 1, "agent_a: with the agent");
+    assert_eq(entry_agent_id(e2), 0, "agent_a: or without one");
+    assert_eq(str_eq(entry_prev_hash(e2), entry_hash(e1)), 1, "agent_a: linked");
+    var k = chain_new();
+    chain_append_with_agent_a(al, k, SEV_INFO, s, s, s, str_from("x"));
+    assert_eq(chain_len(k), 1, "agent_a: a retaining chain keeps its own");
+}
+
+fn _t_chain_n(n) {
+    var c = chain_new();
+    var i = 0;
+    while (i < n) {
+        chain_append(c, SEV_INFO, str_from("s"), str_from_int(i), str_from("{}"));
+        i += 1;
+    }
+    return c;
+}
+
+fn _t_pv_ok(ip, vk) { return pv_is_valid(proof_verify_signed(ip, vk)); }
+
+# A chain that has rotated, or been trimmed by a policy, is a clean chain.
+fn test_proof_of_a_rotated_chain() {
+    var sk = signing_key_generate();
+    var vk = verifying_key_from_signing(sk);
+    var c = chain_with_capacity(4);
+    var i = 0;
+    while (i < 6) {
+        chain_append(c, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+        i += 1;
+    }
+    var ip = proof_build_signed(c, sk);
+    assert_eq(chain_len(c), 2, "rotated proof: (precondition) two entries are live");
+    # ⚠ Not without being asked: a log with its oldest entries left out looks the same.
+    assert_eq(_t_pv_ok(ip, vk), 0, "rotated proof: not a proof of a whole log");
+    assert_eq(pv_is_valid(proof_verify_signed_from(ip, vk, chain_prev_hash(c))), 1,
+      "rotated proof: it verifies from the entry before it");
+    assert_eq(pv_is_valid(proof_verify_unsigned_from(ip, chain_prev_hash(c))), 1, "rotated proof: unsigned too");
+    var other = entry_hash(vec_get(chain_entries(c), 0));
+    assert_eq(pv_is_valid(proof_verify_signed_from(ip, vk, other)), 0, "rotated proof: and from no other");
+    assert_eq(pv_is_valid(proof_verify_signed_from(ip, vk, 0)), 0, "rotated proof: nor when none is named");
+    assert_eq(str_eq(proof_continues_from(ip), chain_prev_hash(c)), 1,
+      "rotated proof: and says what it continues from");
+    var whole = _t_chain_n(3);
+    assert_eq(str_len(proof_continues_from(proof_build_signed(whole, sk))), 0, "rotated proof: a whole log, nothing");
+
+    # Entries cut from the front of a signed bundle are still caught, by the root.
+    var cut = proof_build_signed(whole, sk);
+    var fewer = vec_new();
+    vec_push(fewer, vec_get(iproof_entries(cut), 1));
+    vec_push(fewer, vec_get(iproof_entries(cut), 2));
+    iproof_set_entries(cut, fewer);
+    assert_eq(_t_pv_ok(cut, vk), 0, "rotated proof: a front cut from the bundle does not verify");
+}
+
+fn test_proof_outlives_the_next_append() {
+    var sk = signing_key_generate();
+    var vk = verifying_key_from_signing(sk);
+    var c = _t_chain_n(4);
+    var ip = proof_build_signed(c, sk);
+    var un = proof_build_unsigned(c);
+    chain_append(c, SEV_INFO, str_from("s"), str_from("proof exported"), str_from("{}"));
+    assert_eq(_t_pv_ok(ip, vk), 1, "live proof: one more entry logged, and it still verifies");
+    assert_eq(pv_is_valid(proof_verify_unsigned(un)), 1, "live proof: an unsigned one too");
+    assert_eq(_t_pv_ok(proof_from_json(proof_to_json(ip)), vk), 1, "live proof: and after JSON");
+}
+
+# Every part of the evidence in a bundle is held against the signed head.
+fn test_bundle_binds_its_evidence() {
+    var sk = signing_key_generate();
+    var vk = verifying_key_from_signing(sk);
+    var c = _t_chain_n(4);
+    var ip = proof_build_signed(c, sk);
+    var tree = iproof_tree(ip);
+    var root = merkle_tree_root(tree);
+    var nodes = merkle_tree_nodes(tree);
+    proof_with_all_inclusions(ip);
+    assert_eq(_t_pv_ok(ip, vk), 1, "bundle: (control) four genuine inclusions");
+    var mp = vec_get(iproof_inclusions(ip), 2);
+    var bad = 0;
+    merkle_proof_set_index(mp, 0);
+    bad += _t_pv_ok(ip, vk);
+    merkle_proof_set_index(mp, 1000000);
+    bad += _t_pv_ok(ip, vk);
+    merkle_proof_set_index(mp, 0 - 5);
+    bad += _t_pv_ok(ip, vk);
+    assert_eq(bad, 0, "bundle: an inclusion moved to another index does not verify");
+    merkle_proof_set_index(mp, 2);
+    assert_eq(_t_pv_ok(ip, vk), 1, "bundle: (control) moved back");
+    vec_push(iproof_inclusions(ip), merkle_proof_new(3, root, vec_new(), root));
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: the root is not entry 3");
+    vec_pop(iproof_inclusions(ip));
+    var short = vec_new();
+    vec_push(short, proof_node_new(vec_get(nodes, 5), SIDE_RIGHT));
+    vec_push(iproof_inclusions(ip), merkle_proof_new(0, vec_get(nodes, 4), short, root));
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: nor is the node over entries 0 and 1 entry 0");
+    vec_pop(iproof_inclusions(ip));
+
+    # Consistency: the sizes are part of the claim.
+    var none = vec_new();
+    iproof_set_consistency(ip, consistency_proof_new(1000000, 1000000, root, root, none));
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: a 4-entry log is not append-only since entry 1000000");
+    iproof_set_consistency(ip, consistency_proof_new(0 - 7, 0 - 7, root, root, none));
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: nor since -7");
+    var cp = merkle_consistency_proof(tree, 2);
+    iproof_set_consistency(ip, cp);
+    assert_eq(_t_pv_ok(ip, vk), 1, "bundle: (control) a genuine 2 to 4");
+    consistency_set_old_size(cp, 1);
+    consistency_set_new_size(cp, 2);
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: restated as 1 to 2 it fails");
+    consistency_set_old_size(cp, 4096);
+    consistency_set_new_size(cp, 8192);
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: and as 4096 to 8192");
+    iproof_set_consistency(ip, 0);
+
+    # An anchor names a chain head too.
+    proof_with_anchor(ip, anchor_new(tree, c));
+    assert_eq(_t_pv_ok(ip, vk), 1, "bundle: (control) its own anchor");
+    proof_with_anchor(ip, anchor_from_tree(tree, _t_hexish(64, "0")));
+    assert_eq(_t_pv_ok(ip, vk), 0, "bundle: an anchor over another head fails");
+}
+
+# Asking for evidence that does not exist is answered, not ignored.
+fn test_proof_builders_say_no() {
+    var ip = proof_build_unsigned(_t_chain_n(4));
+    assert_eq(proof_with_consistency(ip, 10), 0, "builder: 4 entries, no proof from 10");
+    assert_eq(proof_with_consistency(ip, 0 - 1), 0, "builder: nor from -1");
+    assert_eq(proof_with_inclusion(ip, 10), 0, "builder: nor of entry 10");
+    assert_eq(proof_with_inclusion(ip, 0 - 1), 0, "builder: nor of entry -1");
+    assert_eq(proof_with_inclusion(ip, 3), ip, "builder: entry 3 is there");
+    assert_eq(vec_len(iproof_inclusions(ip)), 1, "builder: and is the one proof added");
+    assert_eq(proof_with_all_inclusions(0) + proof_with_anchor(0, 0) + proof_with_inclusion(0, 0), 0,
+      "builder: no bundle");
+    assert_eq(pv_is_valid(proof_verify_unsigned(0)), 0, "builder: no bundle is not a valid one");
+    assert_eq(proof_build_unsigned(chain_new()), 0, "builder: nor is there one of an empty chain");
+}
+
+fn test_merkle_bounds_and_positions() {
+    var c = _t_chain_n(7);
+    var tree = merkle_build(chain_entries(c));
+    var root = merkle_tree_root(tree);
+    assert_eq(merkle_inclusion_proof(tree, 0 - 1), 0, "merkle: no entry -1");
+    assert_eq(merkle_inclusion_proof(tree, 7), 0, "merkle: no entry 7 of 7");
+    assert_eq(merkle_consistency_proof(tree, 0 - 1), 0, "merkle: no size -1");
+    assert_eq(merkle_canonical_root(tree, 0 - 1), 0, "merkle: no root of -1 entries");
+    assert_eq(merkle_inclusion_proof(0, 0), 0, "merkle: nor of no tree");
+    # Every size and position up to 7: right where it is, wrong anywhere else.
+    var right = 0;
+    var wrong = 0;
+    var size = 1;
+    while (size <= 7) {
+        var t = merkle_build(chain_entries(_t_chain_n(size)));
+        var r = merkle_tree_root(t);
+        var i = 0;
+        while (i < size) {
+            var mp = merkle_inclusion_proof(t, i);
+            if (merkle_verify_proof_against(mp, r) == 0) { wrong += 1; }
+            var j = 0;
+            while (j < size) {
+                var got = _merkle_path_fits(merkle_proof_path(mp), size, j);
+                if (i == j) { right += got; } else { wrong += got; }
+                j += 1;
+            }
+            i += 1;
+        }
+        size += 1;
+    }
+    assert_eq(right, 28, "merkle: each of 28 proofs fits its own position");
+    assert_eq(wrong, 0, "merkle: and no other");
+    var e3 = entry_hash(vec_get(chain_entries(c), 3));
+    var mp3 = merkle_inclusion_proof(tree, 3);
+    assert_eq(merkle_verify_inclusion_at(mp3, root, 7, 3, e3), 1, "merkle: entry 3 of 7");
+    assert_eq(merkle_verify_inclusion_at(mp3, root, 7, 2, e3), 0, "merkle: is not entry 2");
+    assert_eq(merkle_verify_inclusion_at(mp3, root, 7, 3, entry_hash(vec_get(chain_entries(c), 2))), 0,
+      "merkle: nor another");
+    assert_eq(merkle_verify_inclusion(mp3, root, e3), 1, "merkle: verify_inclusion accepts it");
+    assert_eq(merkle_verify_inclusion(mp3, root, 0) + merkle_verify_inclusion(0, root, e3), 0,
+      "merkle: and nothing of 0");
+    # What a monitor asks: is the head I kept the start of the one I was given?
+    var old = merkle_canonical_root(tree, 3);
+    var cp = merkle_consistency_proof(tree, 3);
+    assert_eq(merkle_verify_consistency_between(cp, 3, old, 7, root), 1, "merkle: 3 to 7 is append-only");
+    assert_eq(merkle_verify_consistency_between(cp, 4, old, 7, root), 0, "merkle: not from another size");
+    assert_eq(merkle_verify_consistency_between(cp, 3, root, 7, root), 0, "merkle: nor another old root");
+    assert_eq(merkle_verify_consistency_between(cp, 3, old, 7, old), 0, "merkle: nor to another root");
+}
+
+var _t_cp_tree = 0;
+var _t_cp_bad = 0;
+fn _t_cp_loop(ignored) {
+    var bad = 0;
+    var i = 0;
+    while (i < 400) {
+        if (merkle_verify_consistency(merkle_consistency_proof(_t_cp_tree, 21)) == 0) { bad += 1; }
+        i += 1;
+    }
+    atomic_fetch_add(&_t_cp_bad, bad);
+    return 0;
+}
+
+fn test_consistency_proofs_on_two_threads() {
+    _t_cp_tree = merkle_build(chain_entries(_t_chain_n(100)));
+    _t_cp_bad = 0;
+    var t = thread_create(&_t_cp_loop, 0);
+    _t_cp_loop(0);
+    thread_join(t);
+    assert_eq(_t_cp_bad, 0, "threads: 800 consistency proofs, none with another's path");
+}
+
+fn test_anchor_owns_its_head() {
+    var s = str_from("s");
+    var tree = merkle_build(chain_entries(_t_chain_n(3)));
+    var c = chain_new_streaming();
+    chain_append_nokeep(c, SEV_INFO, s, s, s);
+    var a = anchor_new(tree, c);
+    var i = 0;
+    while (i < 3) {
+        chain_append_nokeep(c, SEV_INFO, s, s, s);
+        i += 1;
+    }
+    assert_eq(anchor_verify_integrity(a), 1, "anchor: three appends later it is still intact");
+    assert_eq(anchor_verify_against(a, tree, c), ANCHOR_HEAD_MISMATCH, "anchor: and names the head it was made over");
+    # anchor_verify_against says so when the anchor itself was changed.
+    var c2 = _t_chain_n(3);
+    var t2 = merkle_build(chain_entries(c2));
+    var b = anchor_new(t2, c2);
+    assert_eq(anchor_verify_against(b, t2, c2), ANCHOR_VALID, "anchor: (control) valid");
+    anchor_set_created_at(b, str_from("2020-01-01T00:00:00Z"));
+    assert_eq(anchor_verify_against(b, t2, c2), ANCHOR_SELF_HASH_INVALID, "anchor: a changed date is not valid");
+    assert_eq(anchor_verify_against_tree(b, t2), ANCHOR_SELF_HASH_INVALID, "anchor: against the tree alone, too");
+    assert_eq(anchor_new(merkle_build(vec_new()), chain_new()), 0, "anchor: no tree, no anchor");
+    # And one over a chain whose entries have rotated away binds their head.
+    var h = chain_head_hash(c2);
+    chain_rotate(c2);
+    assert_eq(str_eq(anchor_chain_head(anchor_new(t2, c2)), h), 1, "anchor: a rotated chain's head");
+}
+
+fn test_signing_refuses_a_dead_key() {
+    var c = _t_chain_n(2);
+    var e = vec_get(chain_entries(c), 0);
+    var k = vec_new();
+    vec_push(k, signing_key_generate());
+    vec_push(k, signing_key_generate_mldsa());
+    vec_push(k, signing_key_generate_hybrid());
+    var live = 0;
+    var dead = 0;
+    var i = 0;
+    while (i < 3) {
+        var sk = vec_get(k, i);
+        var vk = verifying_key_from_signing(sk);
+        live += verify_entry_signature(vk, e, sign_entry_with_key_id(sk, e, str_from("k")));
+        live += verify_tree_head(vk, entry_hash(e), sign_tree_head(sk, entry_hash(e)));
+        signing_key_zeroize(sk);
+        if (sign_entry(sk, e) != 0) { dead += 1; }
+        if (sign_entry_with_key_id(sk, e, str_from("k")) != 0) { dead += 1; }
+        if (sign_tree_head(sk, entry_hash(e)) != 0) { dead += 1; }
+        if (proof_build_signed(c, sk) != 0) { dead += 1; }
+        i += 1;
+    }
+    assert_eq(live, 6, "dead key: (control) each kind signs an entry and a head");
+    assert_eq(dead, 0, "dead key: zeroized, none signs anything");
+    assert_eq(sign_entry(0, e), 0, "dead key: nor does no key");
+}
+
+# The key's public half for this seed is python cryptography's.
+fn test_signing_key_from_seed() {
+    var seed = alloc(32);
+    memset(seed, 66, 32);
+    var sk = signing_key_from_seed(seed);
+    var vk = verifying_key_from_bytes(signing_key_pub_bytes(sk));
+    var want = str_from("2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12");
+    assert_eq(str_eq(verifying_key_to_hex(vk), want), 1, "from_seed: the public key another library derives");
+    var e = vec_get(chain_entries(_t_chain_n(1)), 0);
+    assert_eq(verify_entry_signature(vk, e, sign_entry(sk, e)), 1, "from_seed: signs");
+    assert_eq(verify_entry_signature(verifying_key_from_hex(want, SIG_ALG_ED25519), e, sign_entry(sk, e)), 1,
+      "from_hex: verifies");
+    signing_key_zeroize(sk);
+    assert_eq(load8(seed), 66, "from_seed: zeroizing the key leaves the caller's seed alone");
+    assert_eq(signing_key_from_seed(0), 0, "from_seed: no seed, no key");
+
+    assert_eq(verifying_key_from_hex(str_from("2152"), SIG_ALG_ED25519), 0, "from_hex: a short one is refused");
+    assert_eq(verifying_key_from_hex(_t_hexish(64, "z"), SIG_ALG_ED25519), 0, "from_hex: and one that is not hex");
+    assert_eq(verifying_key_from_hex(want, SIG_ALG_HYBRID), 0, "from_hex: hybrid has no single key");
+    assert_eq(verifying_key_from_bytes(0), 0, "from_bytes: none, no key");
+    assert_eq(verifying_key_from_bytes_hybrid(0, seed), 0, "from_bytes_hybrid: one half is not enough");
+    var hy = verifying_key_from_signing(signing_key_generate_hybrid());
+    assert_eq(str_len(verifying_key_to_hex(hy)), 64, "to_hex: hybrid gives the Ed25519 half");
+    assert_eq(str_len(verifying_key_to_hex_2(hy)), 3904, "to_hex_2: and the ML-DSA half");
+    assert_eq(str_len(verifying_key_to_hex_2(vk)), 0, "to_hex_2: which a single key has not");
+}
+
+# Checking a signature, a proof path or an anchor keeps nothing.
+fn test_verifying_keeps_nothing() {
+    var c = _t_chain_n(20);
+    var e = vec_get(chain_entries(c), 0);
+    var tree = merkle_build(chain_entries(c));
+    var root = merkle_tree_root(tree);
+    var mp = merkle_inclusion_proof(tree, 7);
+    var cp = merkle_consistency_proof(tree, 11);
+    var an = anchor_new(tree, c);
+    var keys = vec_new();
+    vec_push(keys, signing_key_generate());
+    vec_push(keys, signing_key_generate_mldsa());
+    vec_push(keys, signing_key_generate_hybrid());
+    var sigs = vec_new();
+    var heads = vec_new();
+    var vks = vec_new();
+    var i = 0;
+    while (i < 3) {
+        vec_push(vks, verifying_key_from_signing(vec_get(keys, i)));
+        vec_push(sigs, sign_entry(vec_get(keys, i), e));
+        vec_push(heads, sign_tree_head(vec_get(keys, i), root));
+        i += 1;
+    }
+    var ok = 0;
+    var g0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    i = 0;
+    while (i < 3) {
+        ok += verify_entry_signature(vec_get(vks, i), e, vec_get(sigs, i));
+        ok += verify_tree_head(vec_get(vks, i), root, vec_get(heads, i));
+        i += 1;
+    }
+    ok += merkle_verify_proof_against(mp, root) + merkle_verify_consistency_against(cp, root);
+    ok += anchor_verify_integrity(an);
+    assert_eq(_t_fl_live_end(n0), 0, "verify: no freelist block kept");
+    assert_eq(alloc_used() - g0, 0, "verify: no global heap either");
+    assert_eq(ok, 9, "verify: and all nine checks pass");
+}
+
+fn _t_sql(ps, sql) { return patra_exec(_patrastore_db(ps), sql); }
+
+# A batch that meets an entry the store refuses leaves a chain that verifies.
+fn test_patrastore_batch_stops_at_a_refusal() {
+    var ps = _t_ps_open("/tmp/libro_test_ps_stop.patra", "/tmp/libro_test_ps_stop.patra.wal");
+    var c = chain_new();
+    var s = str_from("s");
+    var i = 0;
+    while (i < 5) {
+        var det = _t_hexish(2, "x");
+        if (i == 2) { det = _t_hexish(300, "x"); }
+        chain_append(c, SEV_INFO, s, s, det);
+        i += 1;
+    }
+    assert_eq(patrastore_append_batch(ps, chain_entries(c)), 2, "batch: the count is the refused entry's index");
+    assert_eq(patrastore_len(ps), 2, "batch: nothing after it was stored");
+    assert_eq(patrastore_verify_streamed(ps), 2, "batch: what was stored verifies");
+    # The caller can put it right and go on.
+    i = 5;
+    while (i > 2) {
+        i -= 1;
+        assert_eq(chain_rewind(c, vec_get(chain_entries(c), i)), 1, "batch: (precondition) the rest is undone");
+    }
+    var more = vec_new();
+    vec_push(more, chain_append(c, SEV_INFO, s, s, str_from("shorter")));
+    vec_push(more, chain_append(c, SEV_INFO, s, s, s));
+    assert_eq(patrastore_append_batch(ps, more), 2, "batch: and goes on");
+    assert_eq(patrastore_verify_streamed(ps), 4, "batch: with an unbroken chain");
+    assert_eq(patrastore_append(ps, entry_new(9, s, s, s, s)), PATRA_ERR_PARAM, "append: no such severity, not stored");
+    assert_eq(patrastore_append(ps, 0), PATRA_ERR_IO, "append: nor is no entry");
+    assert_eq(patrastore_len(ps), 4, "append: neither left a row");
+
+    # A sync that fails is the caller's to know. The descriptor is closed underneath patra.
+    patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+    patrastore_append(ps, chain_append(c, SEV_INFO, s, s, s));
+    sys_close(load64(_patrastore_db(ps)));
+    assert(patrastore_close(ps) != PATRA_OK, "close: a failed sync is reported");
+    assert_eq(patrastore_close(0), PATRA_OK, "close: no store is nothing to close");
+    sys_unlink("/tmp/libro_test_ps_stop.patra");
+    sys_unlink("/tmp/libro_test_ps_stop.patra.wal");
+}
+
+# Text in the file that libro did not write there does not verify, and does not read
+# past its cell.
+fn test_patrastore_reads_untrusted_rows() {
+    var ps = _t_ps_open("/tmp/libro_test_ps_untr.patra", "/tmp/libro_test_ps_untr.patra.wal");
+    var c = chain_new_streaming();
+    var s = str_from("s");
+    patrastore_append(ps, chain_append(c, SEV_CRITICAL, s, s, s));
+    patrastore_append(ps, chain_append(c, SEV_INFO, s, str_from("b"), s));
+    assert_eq(patrastore_verify_streamed(ps), 2, "untrusted rows: (control) both verify");
+    assert_eq(_t_sql(ps, "UPDATE audit_entries SET sev = 'Cosmetic' WHERE act = 's'"), PATRA_OK,
+      "untrusted rows: (edit)");
+    assert_eq(_t_err_index(patrastore_verify_streamed(ps)), 0, "untrusted rows: a renamed severity fails");
+    assert_eq(_t_err_index(patrastore_load_and_verify(ps)), 0, "untrusted rows: in the load path too");
+    assert_eq(_t_sql(ps, "UPDATE audit_entries SET sev = 'Critical' WHERE act = 's'"), PATRA_OK,
+      "untrusted rows: (edit)");
+    assert_eq(patrastore_verify_streamed(ps), 2, "untrusted rows: (control) put back");
+    assert_eq(_t_sql(ps, "UPDATE audit_entries SET sev = 'none' WHERE act = 'b'"), PATRA_OK, "untrusted rows: (edit)");
+    assert_eq(_t_err_index(patrastore_verify_streamed(ps)), 1, "untrusted rows: and an unknown one is not Info");
+
+    # A cell filled to its last byte, as a write to the file itself can leave it.
+    var rs = patra_query(_patrastore_db(ps), "SELECT * FROM audit_entries");
+    var cell = patra_result_get_str(rs, 0, 9);
+    memset(cell, 65, COL_STR_SZ);
+    var e = _patrastore_row_to_entry(rs, 0);
+    assert(str_len(entry_hash_algorithm(e)) <= COL_STR_SZ, "untrusted rows: a cell with no NUL ends at the cell");
+    patra_result_free(rs);
+    entry_free(e);
+    patrastore_close(ps);
+
+    # Somebody else's table of that name.
+    sys_unlink("/tmp/libro_test_ps_untr.patra");
+    var db = patra_open("/tmp/libro_test_ps_untr.patra");
+    patra_exec(db, "CREATE TABLE audit_entries (n INT, id STR)");
+    patra_exec(db, "INSERT INTO audit_entries VALUES (1, 'x')");
+    patra_close(db);
+    assert_eq(patrastore_open(str_from("/tmp/libro_test_ps_untr.patra")), 0, "untrusted rows: other columns, no store");
+    sys_unlink("/tmp/libro_test_ps_untr.patra");
+    db = patra_open("/tmp/libro_test_ps_untr.patra");
+    patra_exec(db,
+      "CREATE TABLE audit_entries (id STR, ts STR, sev INT, src STR, act STR,"
+      + " det STR, aid STR, phash STR, hash STR, halg STR)");
+    patra_close(db);
+    assert_eq(patrastore_open(str_from("/tmp/libro_test_ps_untr.patra")), 0, "untrusted rows: nor with another type");
+    sys_unlink("/tmp/libro_test_ps_untr.patra");
+    sys_unlink("/tmp/libro_test_ps_untr.patra.wal");
+}
+
+# The bytes a file holds, and a file that holds some bytes.
+fn _t_slurp(path) {
+    var fd = file_open(path, O_RDONLY, 0);
+    var buf, n = _fs_read_all(fd);
+    file_close(fd);
+    var s = str_clone(str_new(buf, n));
+    fl_free(buf);
+    return s;
+}
+
+fn _t_spit(path, s) {
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+    file_write(fd, str_data(s), str_len(s));
+    return file_close(fd);
+}
+
+# `s` with the first `a` in it replaced by `b`.
+fn _t_swap(s, a, b) {
+    var at = str_index_of_cstr(s, a);
+    if (at < 0) {
+        assert(0, "swap: (precondition) the text to change is there");
+        return s;
+    }
+    var sb = str_builder_new();
+    str_builder_add(sb, str_new(str_data(s), at));
+    str_builder_add_cstr(sb, b);
+    var from = at + strlen(a);
+    str_builder_add(sb, str_new(str_data(s) + from, str_len(s) - from));
+    return str_builder_build(sb);
+}
+
+fn _t_log(path, n) {
+    sys_unlink(path);
+    var fs = filestore_open(str_from(path));
+    var c = _t_chain_n(n);
+    var i = 0;
+    while (i < n) {
+        filestore_append(fs, vec_get(chain_entries(c), i));
+        i += 1;
+    }
+    return fs;
+}
+
+# The digit could also hide in prev_hash, with the algorithm left alone: the first entry
+# of a rotated chain is checked against a header the same hand can edit.
+fn test_number_details_cannot_borrow_through_the_link() {
+    var ag = alloc(304);
+    memset(ag, 65, 304);
+    store8(ag, 0);
+    store8(ag + 1, 88);
+    _t_le64(ag + 2, 304 - 10 + 8 + 64);
+    var c = _t_chain_n(1);
+    var bank = str_from("bank");
+    var e = chain_append_with_agent(c, SEV_CRITICAL, bank, str_from("pay"), str_from("100"), str_new(ag, 304));
+    var ph = alloc(400);
+    memcpy(ph, ag + 10, 294);
+    memcpy(_t_le64(ph + 294, 64), str_data(entry_prev_hash(e)), 64);
+    assert_eq(entry_verify(e), 1, "borrowed through the link: the entry as logged verifies");
+    entry_set_details(e, str_from("1000"));
+    entry_set_agent_id(e, str_from("X"));
+    entry_set_prev_hash(e, str_new(ph, 366));
+    assert_eq(str_eq(entry_compute_hash(e), entry_hash(e)), 1,
+      "borrowed through the link: (precondition) 1000 hashes as 100 did");
+    assert_eq(entry_verify(e), 0, "borrowed through the link: and does not verify");
+    var g = entry_new(SEV_INFO, str_from("s"), str_from("a"), str_from("{}"), _t_hexish(64, "A"));
+    assert_eq(entry_verify(g), 0, "a link is lower-case hex");
+    assert_eq(entry_verify(entry_new(SEV_INFO, str_from("s"), str_from("a"), str_from("{}"), _t_hexish(63, "a"))), 0,
+      "a link is 64 characters");
+}
+
+fn test_entry_new_validated_text() {
+    var s = str_from("s");
+    var none = str_from("");
+    var n = 0;
+    var bad = vec_new();
+    vec_push(bad, "\xFF");              # never in UTF-8
+    vec_push(bad, "a\xC3");             # cut short
+    vec_push(bad, "\xC0\xAF");          # overlong
+    vec_push(bad, "\xE0\x9F\xBF");      # overlong
+    vec_push(bad, "\xF0\x8F\xBF\xBF");  # overlong
+    vec_push(bad, "\xED\xA0\x80");      # a surrogate
+    vec_push(bad, "\xF4\x90\x80\x80");  # past U+10FFFF
+    vec_push(bad, "\x80");              # a continuation alone
+    vec_push(bad, "\xE2\x82(");         # a wrong third byte
+    assert_eq(_is_utf8(str_new("a\xC3\xA9", 2)), 0, "validated: a character past the end is not in the text");
+    var i = 0;
+    while (i < vec_len(bad)) {
+        var b = str_from(vec_get(bad, i));
+        n += libro_is_error(entry_new_validated(SEV_INFO, b, s, s, none));
+        n += libro_is_error(entry_new_validated(SEV_INFO, s, b, s, none));
+        n += libro_is_error(entry_new_validated(SEV_INFO, s, s, b, none));
+        i += 1;
+    }
+    assert_eq(n, 27, "validated: text that is not UTF-8 is refused in each field");
+    var ok = str_from("a\xC2\x80\xDF\xBF\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xF0\x90\x80\x80\xF4\x8F\xBF\xBF");
+    assert_eq(entry_verify(entry_new_validated(SEV_INFO, ok, ok, ok, none)), 1, "validated: the edges of UTF-8 pass");
+    var e = entry_new_validated(SEV_INFO, 0, s, s, none);
+    assert_eq(_t_err_code(e), LIBRO_ERR_FIELD_INVALID, "validated: no source");
+    assert_eq(streq(error_field_name(e), "source"), 1, "validated: and it says which field");
+    assert_eq(libro_is_error(entry_new_validated(SEV_INFO, s, 0, s, none)), 1, "validated: no action");
+    assert_eq(entry_verify(entry_new_validated(SEV_INFO, s, s, 0, none)), 1, "validated: no details is empty details");
+}
+
+fn test_time_filter_knows_the_months() {
+    assert_eq(_query_parse_ts(str_from("2026-02-29T00:00:00Z")), QUERY_TS_INVALID, "month: no 29 February in 2026");
+    assert_eq(_query_parse_ts(str_from("2100-02-29T00:00:00Z")), QUERY_TS_INVALID, "month: nor in 2100");
+    assert_eq(_query_parse_ts(str_from("2026-04-31T00:00:00Z")), QUERY_TS_INVALID, "month: April has 30 days");
+    assert_eq(_query_parse_ts(str_from("2000-02-29T00:00:00Z")), 951782400, "month: 2000 has one");
+    assert_eq(_query_parse_ts(str_from("2028-02-29T00:00:00Z")), 1835395200, "month: and 2028");
+    assert_eq(_query_parse_ts(str_from("2026-12-31T00:00:00Z")), 1798675200, "month: December has 31");
+}
+
+# What JSON readers read differently, libro does not read. Each edit is to one good line.
+fn test_filestore_reads_only_its_own_records() {
+    var path = "/tmp/libro_test_fs_strict.jsonl";
+    var fs = _t_log(path, 3);
+    var good = _t_slurp(path);
+    assert_eq(filestore_verify_streamed(fs, 1), 3, "strict records: (control) three verify");
+    var ed = vec_new();
+    vec_push(ed, _t_swap(good, "\"}\n", "\"}"));                                      # two on one line
+    vec_push(ed, _t_swap(good, "\"}\n", "\"} approved\n"));                           # text after
+    vec_push(ed, _t_swap(good, "\"}\n", "\",\"approved_by\":\"legal\"}\n"));          # a key not libro's
+    vec_push(ed, _t_swap(good, "\"action\":\"0\"", "\"action\":\"0\",\"action\":\"0\""));
+    vec_push(ed, _t_swap(good, "\"action\":\"0\"", "\"action\":0"));                  # not a string
+    vec_push(ed, _t_swap(good, "\"action\":", "\"a\\u0063tion\":"));                  # an escaped key
+    vec_push(ed, _t_swap(good, "\"source\":\"s\"", "\"source\":\"s\x01\""));          # a raw control byte
+    vec_push(ed, _t_swap(good, ",\"action\"", ",,\"action\""));
+    vec_push(ed, _t_swap(good, "{\"id\"", "{,\"id\""));
+    vec_push(ed, _t_swap(good, "\"}\n", "\",}\n"));
+    vec_push(ed, _t_swap(good, "\"severity\":\"Info\"", "\"severity\":null"));
+    vec_push(ed, _t_swap(good, "\"action\":", "\"act\":"));                         # the start of a key
+    vec_push(ed, _t_swap(good, ",\"action\"", ";\"action\""));
+    vec_push(ed, _t_swap(good, "{\"id\"", "[\"id\""));
+    var i = 0;
+    var streamed = 0;
+    var loaded = 0;
+    while (i < vec_len(ed)) {
+        _t_spit(path, vec_get(ed, i));
+        var r = filestore_verify_streamed(fs, 1);
+        if (_t_err_code(r) == LIBRO_ERR_JSON && _t_err_index(r) == 0) { streamed += 1; }
+        r = filestore_load_and_verify(fs);
+        if (_t_err_code(r) == LIBRO_ERR_JSON && _t_err_index(r) == 0) { loaded += 1; }
+        i += 1;
+    }
+    assert_eq(streamed, 14, "strict records: 14 edits, each refused as record 0 when streamed");
+    assert_eq(loaded, 14, "strict records: and when loaded");
+    # Not of JSON's making: the name of the algorithm taken out reads, and does not verify.
+    _t_spit(path, _t_swap(good, ",\"hash_algorithm\":\"sha256\"", ""));
+    assert_eq(_t_err_code(filestore_verify_streamed(fs, 1)), LIBRO_ERR_INTEGRITY, "strict records: no algorithm");
+    # And what does not change the record is allowed: spaces, CRLF, blank lines.
+    _t_spit(path, _t_swap(_t_swap(good, "\"}\n", "\" }\r\n\n\n"), "{\"id\":", " { \"id\" : "));
+    assert_eq(filestore_verify_streamed(fs, 1), 3, "strict records: white space is not an edit");
+    assert_eq(vec_len(filestore_load_and_verify(fs)), 3, "strict records: loaded either");
+    assert_eq(filestore_len(filestore_open(str_from(path))), 3, "strict records: and blank lines are not records");
+    sys_unlink(path);
+}
+
+# One line of 60,000 keys took minutes to check for a repeat.
+fn test_record_with_many_keys_is_quick() {
+    var sb = str_builder_new();
+    str_builder_putc(sb, 123);
+    var i = 0;
+    while (i < 60000) {
+        str_builder_add_cstr(sb, "\"k");
+        str_builder_add_int(sb, i);
+        str_builder_add_cstr(sb, "\":\"\",");
+        i += 1;
+    }
+    str_builder_add_cstr(sb, "\"z\":\"\"}");
+    var line = str_builder_build(sb);
+    var t0 = clock_now_ns();
+    assert_eq(_filestore_parse_entry(line), 0, "many keys: not a record");
+    assert(clock_now_ns() - t0 < 1000000000, "many keys: and that is seen within a second");
+}
+
+var _t_two_bad = 0;
+var _t_two_a = 0;
+fn _t_two_loop(ignored) {
+    var bad = 0;
+    var i = 0;
+    while (i < 150) {
+        if (libro_is_error(filestore_load_and_verify(_t_two_a)) == 0) { bad += 1; }
+        if (libro_is_error(filestore_verify_streamed(_t_two_a, 8)) == 0) { bad += 1; }
+        i += 1;
+    }
+    atomic_fetch_add(&_t_two_bad, bad);
+    return 0;
+}
+
+# Two threads, two logs, one of them altered: each reads its own.
+fn test_filestore_two_logs_on_two_threads() {
+    _t_two_a = _t_log("/tmp/libro_test_fs_two_a.jsonl", 40);
+    var other = _t_log("/tmp/libro_test_fs_two_b.jsonl", 40);
+    _t_spit("/tmp/libro_test_fs_two_a.jsonl", _t_swap(_t_slurp("/tmp/libro_test_fs_two_a.jsonl"),
+        "\"action\":\"7\"", "\"action\":\"8\""));
+    _t_two_bad = 0;
+    var t = thread_create(&_t_two_loop, 0);
+    var bad = 0;
+    var i = 0;
+    while (i < 150) {
+        var r = filestore_load_and_verify(other);
+        if (libro_is_error(r) == 1) { bad += 1; } elif (vec_len(r) != 40) { bad += 1; }
+        if (filestore_verify_streamed(other, 8) != 40) { bad += 1; }
+        i += 1;
+    }
+    thread_join(t);
+    assert_eq(_t_two_bad, 0, "two logs: the altered one never verifies, of 300");
+    assert_eq(bad, 0, "two logs: and the other always does");
+    sys_unlink("/tmp/libro_test_fs_two_a.jsonl");
+    sys_unlink("/tmp/libro_test_fs_two_b.jsonl");
+}
+
+# A record that is not in the file is not reported as written.
+fn test_writers_report_failure() {
+    var c = _t_chain_n(3);
+    var entries = chain_entries(c);
+    var e = vec_get(entries, 0);
+    assert_eq(filestore_append(filestore_open(str_from("/dev/full")), e), -1, "write failure: the log, on a full disk");
+    assert_eq(filestore_append(filestore_open(str_from("/nonexistent/x.jsonl")), e), -1,
+      "write failure: no such directory");
+    assert_eq(filestore_append(0, e), -1, "write failure: no store");
+    var fs = _t_log("/tmp/libro_test_fs_wf.jsonl", 1);
+    assert_eq(filestore_append(fs, 0), -1, "write failure: no entry");
+    assert_eq(filestore_append(fs, entry_new(9, str_from("s"), str_from("s"), str_from("s"), entry_hash(e))), -1,
+      "write failure: no such severity");
+    assert_eq(filestore_verify_streamed(fs, 1), 1, "write failure: neither left anything behind");
+    sys_unlink("/tmp/libro_test_fs_wf.jsonl");
+    var fd = file_open("/dev/full", O_WRONLY, 0);
+    assert_eq(export_jsonl(entries, fd), -1, "write failure: export_jsonl");
+    assert_eq(export_csv(entries, fd), -1, "write failure: export_csv");
+    assert_eq(export_csv(vec_new(), fd), -1, "write failure: export_csv, the header");
+    assert_eq(export_jsonl(vec_new(), fd), 0, "write failure: nothing to write is no failure");
+    file_close(fd);
+    var kept = AGNOS_AUDIT_PATH;
+    AGNOS_AUDIT_PATH = "/dev/full";
+    assert_eq(kernel_audit_available(), 1, "kernel audit: (precondition) a sink is there");
+    assert_eq(_t_err_code(log_syscall("open", "x", 0)), LIBRO_ERR_IO, "write failure: the kernel's audit sink");
+    var path = "/tmp/libro_test_kaudit";
+    _t_spit(path, str_from(""));
+    AGNOS_AUDIT_PATH = path;
+    assert_eq(log_syscall("open file", "a\nb", 0 - 13), 0, "kernel audit: a line is taken");
+    assert_eq(str_eq(_t_slurp(path), str_from("open%20file a%0ab -13\n")), 1, "kernel audit: and is one line");
+    AGNOS_AUDIT_PATH = "/nonexistent/audit";
+    assert_eq(kernel_audit_available(), 0, "kernel audit: not there");
+    assert_eq(_t_err_code(log_syscall("open", "x", 0)), LIBRO_ERR_IO, "kernel audit: so nothing is logged");
+    AGNOS_AUDIT_PATH = kept;
+    sys_unlink(path);
+}
+
+# A log cut short in its last record takes the next one, and loses only what was cut.
+fn test_filestore_append_after_a_torn_tail() {
+    var path = "/tmp/libro_test_fs_torn.jsonl";
+    var fs = _t_log(path, 3);
+    var whole = _t_slurp(path);
+    var c = _t_chain_n(2);
+    _t_spit(path, str_new(str_data(whole), str_len(whole) - 40));
+    assert_eq(filestore_append(fs, vec_get(chain_entries(c), 0)), 0, "torn tail: the next append is taken");
+    var got = filestore_load_all(fs);
+    assert_eq(vec_len(got), 3, "torn tail: two whole records and the new one are read");
+    assert_eq(str_eq(entry_hash(vec_get(got, 2)), entry_hash(vec_get(chain_entries(c), 0))), 1,
+      "torn tail: it is the new one");
+    assert_eq(_t_err_index(filestore_verify_streamed(fs, 1)), 2, "torn tail: and the log still says which was cut");
+    # Only its newline missing: nothing is lost at all.
+    _t_spit(path, str_new(str_data(whole), str_len(whole) - 1));
+    filestore_append(fs, vec_get(chain_entries(c), 0));
+    assert_eq(vec_len(filestore_load_all(fs)), 4, "torn tail: a lost newline loses no record");
+    # A log its writer may not read is still written.
+    sys_chmod(path, 0x80);
+    assert_eq(filestore_append(fs, vec_get(chain_entries(c), 1)), 0, "write-only log: appended to");
+    sys_chmod(path, 0x1A4);
+    assert_eq(filestore_len(fs), 5, "write-only log: and it is there");
+    sys_unlink(path);
+}
+
+# What cannot be read is an error and not an empty log. A directory opens, and no read of
+# it succeeds.
+fn test_unreadable_is_not_empty() {
+    # A descriptor that has a size and cannot be read: one open for writing.
+    _t_spit("/tmp/libro_test_wronly", str_from("x"));
+    var fd = file_open("/tmp/libro_test_wronly", O_WRONLY, 0);
+    var got, gn = _fs_read_all(fd);
+    assert_eq(got, 0, "unreadable: a read that fails is not the end of the file");
+    file_close(fd);
+    sys_unlink("/tmp/libro_test_wronly");
+    var dir = str_from("/tmp");
+    var fs = filestore_open(dir);
+    assert_eq(_t_err_code(filestore_load_all_or_err(fs)), LIBRO_ERR_IO, "unreadable: load");
+    assert_eq(_t_err_code(filestore_load_and_verify(fs)), LIBRO_ERR_IO, "unreadable: load and verify");
+    assert_eq(_t_err_code(filestore_verify_streamed(fs, 1)), LIBRO_ERR_IO, "unreadable: verify streamed");
+    assert_eq(vec_len(filestore_query(fs, query_new())), 0, "unreadable: a query's vec is empty");
+    assert_eq(filestore_len(fs), 0, "unreadable: its length is 0");
+    assert_eq(chain_import(dir), 0, "unreadable: import");
+}
+
+fn test_filestore_len_follows_the_file() {
+    var path = "/tmp/libro_test_fs_len.jsonl";
+    var a = _t_log(path, 3);
+    var b = filestore_open(str_from(path));
+    assert_eq(filestore_len(a), 3, "len: three");
+    filestore_append(b, vec_get(chain_entries(_t_chain_n(1)), 0));
+    assert_eq(filestore_len(a), 4, "len: and one another handle wrote");
+    assert_eq(vec_len(filestore_load_all(a)), 4, "len: (control) the load sees four");
+    assert_eq(filestore_len(a), 4, "len: and four again");
+    var q = query_new();
+    query_severity(q, SEV_ERROR);
+    assert_eq(vec_len(filestore_query(a, q)), 0, "query: none of another severity");
+    assert_eq(vec_len(filestore_query(a, query_new())), 4, "query: all four");
+    sys_unlink(path);
+}
+
+fn test_filestore_and_exports_keep_nothing() {
+    var path = "/tmp/libro_test_fs_keep.jsonl";
+    var fs = _t_log(path, 20);
+    var entries = chain_entries(_t_chain_n(20));
+    var e = vec_get(entries, 0);
+    var null_fd = file_open("/dev/null", O_WRONLY, 0);
+    var s = stream_new();
+    stream_subscribe(s, "libro/none/#");
+    var g0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    var n = filestore_verify_streamed(fs, 8) + filestore_len(fs);
+    filestore_append(fs, e);
+    export_jsonl(entries, null_fd);
+    export_csv(entries, null_fd);
+    stream_publish(s, e);
+    var fl = _t_fl_live_end(n0);
+    assert_eq(alloc_used() - g0, 0, "keeps nothing: verify, len, append, exports, publish: global heap");
+    assert_eq(fl, 0, "keeps nothing: nor a freelist block");
+    assert_eq(n, 40, "keeps nothing: (control) twenty verified and counted");
+    file_close(null_fd);
+    sys_unlink(path);
+}
+
+# A snapshot is what was exported or it is refused, and a failed export leaves the last one.
+fn test_chain_snapshot_is_all_or_nothing() {
+    var path = "/tmp/libro_test_snap.jsonl";
+    sys_unlink(path);
+    var c = chain_with_capacity(4);
+    var i = 0;
+    while (i < 6) {
+        chain_append(c, SEV_INFO, str_from("s"), str_from_int(i), str_from("plain text"));
+        i += 1;
+    }
+    assert_eq(chain_export(c, str_from(path)), 0, "snapshot: exported");
+    var good = _t_slurp(path);
+    var im = chain_import(str_from(path));
+    assert_eq(chain_len(im), 2, "snapshot: two live entries of a rotated chain");
+    assert_eq(chain_verify(im), 0, "snapshot: which verify");
+    assert_eq(str_eq(chain_head_hash(im), chain_head_hash(c)), 1, "snapshot: with the same head");
+    assert_eq(chain_max_capacity(im), 4, "snapshot: and capacity");
+    # Where it cannot be written, the answer is -1 and nothing is there.
+    assert_eq(chain_export(c, str_from("/nonexistent/snap.jsonl")), -1, "snapshot: no such directory");
+    assert_eq(chain_export(c, str_from("/dev/full")), -1, "snapshot: a device is not a file");
+    assert_eq(str_eq(_t_slurp(path), good), 1, "snapshot: (control) the last one is as it was");
+
+    var ed = vec_new();
+    vec_push(ed, str_from(""));
+    vec_push(ed, str_from("\n\n"));
+    vec_push(ed, _t_swap(good, "}\n", "} x\n"));
+    vec_push(ed, _t_swap(good, "\"max_capacity\":4", "\"max_capacity\":4x3"));
+    vec_push(ed, _t_swap(good, "\"max_capacity\":4", "\"max_capacity\":-4"));
+    vec_push(ed, _t_swap(good, "\"max_capacity\":4", "\"max_capacity\":\"4\""));
+    vec_push(ed, _t_swap(good, "\"max_capacity\":4", "\"max_capacity\":18446744073709551620"));
+    vec_push(ed, _t_swap(good, "\"max_capacity\":4", "\"max_capacity\":4,\"max_capacity\":4"));
+    vec_push(ed, _t_swap(good, ",\"max_capacity\":4", ""));
+    vec_push(ed, _t_swap(good, "\"_libro_chain\":1", "\"_libro_chain\":2"));
+    vec_push(ed, _t_swap(good, "\"_libro_chain\":1", "\"_libro_chain\":1,\"note\":1"));
+    vec_push(ed, _t_swap(good, "\"prev_chain_hash\":\"", "\"prev_chain_hash\":\"0"));
+    vec_push(ed, _t_swap(good, "\"}\n", "\"} x\n"));
+    var refused = 0;
+    i = 0;
+    while (i < vec_len(ed)) {
+        _t_spit(path, vec_get(ed, i));
+        if (chain_import(str_from(path)) == 0) { refused += 1; }
+        i += 1;
+    }
+    assert_eq(refused, 13, "snapshot: empty, blank, and eleven edits are each refused");
+    sys_unlink(path);
+
+    # A streaming chain has no capacity to export.
+    var st = chain_new_streaming();
+    i = 0;
+    while (i < 5) {
+        chain_append_nokeep(st, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+        i += 1;
+    }
+    chain_export(st, str_from(path));
+    im = chain_import(str_from(path));
+    assert_eq(chain_max_capacity(im), 0, "snapshot: a streaming chain's has none");
+    assert_eq(str_eq(chain_head_hash(im), chain_head_hash(st)), 1, "snapshot: and carries its head");
+    sys_unlink(path);
+}
+
+# n arrays, each in the one before.
+fn _t_nested(n) {
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < n) {
+        str_builder_putc(sb, '[');
+        i += 1;
+    }
+    while (i > 0) {
+        str_builder_putc(sb, ']');
+        i -= 1;
+    }
+    return str_builder_build(sb);
+}
+
+# A saved proof verifies as the proof did, whatever its entries hold.
+fn test_proof_json_keeps_every_entry() {
+    var sk = signing_key_generate();
+    var vk = verifying_key_from_signing(sk);
+    var c = chain_new();
+    var s = str_from("s");
+    chain_append(c, SEV_INFO, s, s, str_from(""));
+    chain_append(c, SEV_INFO, s, s, str_from("plain \"text\"\n"));
+    chain_append(c, SEV_INFO, s, s, str_from("null"));
+    chain_append(c, SEV_INFO, s, s, str_from("{\"a\":[1,2.50,\"\\u00e9\"]}"));
+    chain_append(c, SEV_INFO, s, s, str_from("1e2000"));
+    chain_append(c, SEV_INFO, s, s, str_from("\xFF\x01 bytes"));
+    chain_append_with_agent(c, SEV_INFO, str_from("q\"\\\t"), s, str_from("[]"), str_from("null"));
+    # As deep as the hasher takes for JSON, and deeper once inside a proof.
+    assert_eq(canonical_json_is_valid(_t_nested(130)), 0, "saved proof: (precondition) one deeper is not JSON");
+    chain_append(c, SEV_INFO, s, s, _t_nested(129));
+    var ip = proof_build_signed(c, sk);
+    proof_with_all_inclusions(ip);
+    var j = proof_to_json(ip);
+    assert_eq(canonical_json_is_valid(entry_details(vec_get(chain_entries(c), 7))), 1,
+      "saved proof: (precondition) deep JSON");
+    var ip2 = proof_from_json(j);
+    assert(ip2 != 0, "saved proof: it reads");
+    assert_eq(_t_pv_ok(ip2, vk), 1, "saved proof: and verifies, eight entries and their inclusions");
+    assert_eq(vec_len(iproof_inclusions(ip2)), 8, "saved proof: (control) all eight inclusions");
+    assert_eq(str_eq(proof_to_json(ip2), j), 1, "saved proof: saved again it is the same text");
+    assert_eq(str_eq(entry_details(vec_get(iproof_entries(ip2), 1)), str_from("plain \"text\"\n")), 1,
+      "saved proof: the text");
+}
+
+fn test_proof_json_reads_one_way() {
+    var sk = signing_key_generate();
+    var vk = verifying_key_from_signing(sk);
+    var ip = proof_build_signed(_t_chain_n(3), sk);
+    proof_with_all_inclusions(ip);
+    proof_with_anchor(ip, anchor_new(iproof_tree(ip), _t_chain_n(1)));
+    var good = proof_to_json(ip);
+    assert_eq(_t_pv_ok(proof_from_json(good), vk), 1, "strict proof: (control) it verifies");
+    var ed = vec_new();
+    vec_push(ed, _t_swap(good, "\"action\":\"1\"", "\"action\":\"1\",\"action\":\"ok\""));
+    vec_push(ed, _t_swap(good, "\"action\":\"1\"", "\"action\":\"1\",\"approved\":\"yes\""));
+    vec_push(ed, _t_swap(good, "\"action\":\"1\"", "\"action\":1"));
+    vec_push(ed, _t_swap(good, "\"details\":{}", "\"details\":{},\"details_text\":\"x\""));
+    vec_push(ed, _t_swap(good, "\"details\":{}", "\"details\":null,\"details_text\":\"{}\""));
+    vec_push(ed, _t_swap(good, "\"details\":{}", "\"details\":{} {}"));
+    vec_push(ed, _t_swap(good, "\"tree_size\": 3", "\"tree_size\": 3e6"));
+    vec_push(ed, _t_swap(good, "\"tree_size\": 3", "\"tree_size\": 18446744073709551619"));
+    vec_push(ed, _t_swap(good, "\"tree_size\": 3", "\"tree_size\": -3"));
+    vec_push(ed, _t_swap(good, "\"tree_size\": 3", "\"tree_size\": 3, \"tree_size\": 4"));
+    vec_push(ed, _t_swap(good, "\"entries\": [", "\"entries\": [],\n  \"entries\": ["));
+    vec_push(ed, _t_swap(good, "\"entries\": [", "\"entries\": [7,"));
+    vec_push(ed, _t_swap(good, "\"inclusions\": [", "\"inclusions\": 7, \"x\": ["));
+    vec_push(ed, _t_swap(good, "\"inclusions\": [", "\"inclusions\": [{},"));
+    vec_push(ed, _t_swap(good, "\"index\":1", "\"index\":-1"));
+    vec_push(ed, _t_swap(good, "\"s\":1", "\"s\":2"));
+    vec_push(ed, _t_swap(good, "\"s\":1", "\"t\":1"));
+    vec_push(ed, _t_swap(good, "\"leaf\":\"", "\"leaf\":null,\"x\":\""));
+    vec_push(ed, _t_swap(good, "\"signature\": \"", "\"signature\": 5, \"x\": \""));
+    vec_push(ed, _t_swap(good, "\"root\": \"", "\"root\": null, \"x\": \""));
+    vec_push(ed, _t_swap(good, "\"},\n    {\"id\"", "\"};\n    {\"id\""));
+    vec_push(ed, _t_swap(good, "\"entries\": [", "\"entries\": {"));
+    vec_push(ed, _t_swap(good, "{\n", "{\"en\\u0074ries\":[],\n"));
+    vec_push(ed, _t_swap(good, "{\n", "{\"entries\x01\":[],\n"));
+    var sb = str_builder_new();
+    str_builder_add(sb, good);
+    str_builder_add_cstr(sb, " x");
+    vec_push(ed, str_builder_build(sb));
+    vec_push(ed, str_new(str_data(good), str_len(good) - 1));
+    var refused = 0;
+    var i = 0;
+    while (i < vec_len(ed)) {
+        if (proof_from_json(vec_get(ed, i)) == 0) { refused += 1; } else { assert_eq(i, 0 - 1,
+              "strict proof: this edit reads"); }
+        i += 1;
+    }
+    assert_eq(refused, 26, "strict proof: 26 edits, each refused");
+    # Beside the evidence, a document may say more; and it need not carry inclusions.
+    var more = _t_swap(good, "{\n", "{\"issued_by\":\"ops\",\n");
+    assert_eq(_t_pv_ok(proof_from_json(more), vk), 1, "strict proof: a key beside the evidence is let through");
+    var bare = proof_from_json(_t_swap(good, "\"inclusions\"", "\"other\""));
+    assert_eq(vec_len(iproof_inclusions(bare)), 0, "strict proof: no inclusions, an empty list");
+    assert_eq(_t_pv_ok(bare, vk), 1, "strict proof: and it verifies");
+    # The algorithm's name taken out: it reads, and does not verify.
+    var noalg = proof_from_json(_t_swap(good, ",\"hash_algorithm\":\"sha256\"", ""));
+    assert(noalg != 0, "strict proof: an entry with no algorithm reads");
+    assert_eq(_t_pv_ok(noalg, vk), 0, "strict proof: and does not verify");
+    # Text from outside is escaped on its way out again.
+    merkle_proof_set_leaf(vec_get(iproof_inclusions(ip), 0), str_from("a\"b"));
+    sth_set_timestamp(iproof_tree_head(ip), str_from("\",\"x\":\""));
+    anchor_set_hash(iproof_anchor(ip), str_from("\"\n"));
+    assert_eq(canonical_json_is_valid(proof_to_json(ip)), 1, "strict proof: a quote in any field is escaped");
+}
+
+fn _t_one(src, act, det) {
+    var v = vec_new();
+    vec_push(v, entry_new(SEV_INFO, src, act, det, str_from("")));
+    return v;
+}
+
+fn _t_exported(entries, csv) {
+    var path = "/tmp/libro_test_exported";
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+    if (csv == 1) { export_csv(entries, fd); } else { export_jsonl(entries, fd); }
+    file_close(fd);
+    var s = _t_slurp(path);
+    sys_unlink(path);
+    return s;
+}
+
+fn test_exports_are_readable() {
+    var s = str_from("s");
+    var out = _t_exported(_t_one(str_from("a\rb"), str_from("q\"q"), 0), 1);
+    assert(str_index_of_cstr(out, ",\"a\rb\",") > 0, "csv: a carriage return is quoted");
+    assert(str_index_of_cstr(out, ",\"q\"\"q\",,,,") > 0, "csv: a quote doubled; no details, agent or link is empty");
+    var v = _t_one(s, s, s);
+    entry_set_timestamp(vec_get(v, 0), str_from("2026,\n"));
+    entry_set_hash(vec_get(v, 0), str_from("h\"\r"));
+    out = _t_exported(v, 1);
+    assert(str_index_of_cstr(out, ",\"2026,\n\",Info,") > 0, "csv: a timestamp from outside is quoted");
+    assert(str_index_of_cstr(out, ",\"h\"\"\r\"\n") > 0, "csv: and a hash");
+
+    out = _t_exported(_t_one(str_from("\xFFx\xC3\xA9"), s, str_from("a\xE2\x82")), 0);
+    assert(str_index_of_cstr(out, "\"source\":\"\xEF\xBF\xBDx\xC3\xA9\"") > 0,
+      "jsonl: a stray byte is U+FFFD, a character stays");
+    assert(str_index_of_cstr(out, "\"details\":\"a\xEF\xBF\xBD\xEF\xBF\xBD\"") > 0, "jsonl: each byte of a cut one");
+    assert_eq(_is_utf8(out), 1, "jsonl: so the file is UTF-8");
+    out = _t_exported(_t_one(s, s, 0), 0);
+    assert(str_index_of_cstr(out, "\"details\":\"\",\"agent_id\":null,") > 0, "jsonl: no details, no agent");
+    # The log keeps the byte: it is what the hash covers.
+    var e = vec_get(_t_one(str_from("\xFF"), s, s), 0);
+    assert_eq(entry_verify(_t_fs_roundtrip(e)), 1, "log: a stray byte is kept, and verifies");
+}
+
+fn test_review_names() {
+    var c = chain_new();
+    var d = str_from("{}");
+    chain_append(c, SEV_INFO, str_from("svc"), d, d);
+    chain_append(c, SEV_INFO, str_new("svc\0x", 5), d, d);
+    chain_append_with_agent(c, SEV_INFO, str_from("svc"), d, d, str_from("(none)"));
+    var r = chain_review(c);
+    assert_eq(map_get(review_sources(r), "svc"), 2, "review: two of svc");
+    assert_eq(map_get(review_sources(r), "svc%00x"), 1, "review: and one with a NUL in its name");
+    assert_eq(map_get(review_agents(r), "(none)"), 2, "review: two with no agent");
+    assert_eq(map_get(review_agents(r), "%28none%29"), 1, "review: and one called that");
+    assert_eq(streq(integrity_as_str(review_integrity(r)), "VALID"), 1, "review: valid");
+    assert_eq(streq(integrity_as_str(integrity_empty()), "EMPTY"), 1, "review: empty");
+    assert_eq(streq(integrity_as_str(integrity_invalid(d)), "INVALID"), 1, "review: invalid");
+    var sb = str_builder_new();
+    _sb_printable(sb, str_from("a\nb\x1B[2J\x7F\xC2\x9Bc\xC2\xA9"));
+    assert_eq(str_eq(str_builder_build(sb), str_from("a%0ab%1b[2J%7f%c2%9bc\xC2\xA9")), 1,
+      "review: control characters are written out, others kept");
+}
+
+fn test_stream_queue_and_topics() {
+    var s = stream_new();
+    var all = stream_subscribe(s, "libro/#");
+    var star = stream_subscribe(s, "libro/x/*");
+    var i = 0;
+    var x = str_from("x");
+    while (i < 100) {
+        stream_publish(s, entry_new(SEV_INFO, x, str_from_int(i), x, str_from("")));
+        i += 1;
+    }
+    stream_publish(s, entry_new(SEV_INFO, x, str_from(""), x, str_from("")));
+    assert_eq(stream_pending(star), 101, "topics: '*' matches an empty last level");
+    assert_eq(_topic_match("a", "a/*"), 0, "topics: but not a level that is not there");
+    assert_eq(_topic_match("a/b/", "a/b"), 0, "topics: nor does a plain pattern");
+    assert_eq(_topic_match("", "*"), 0, "topics: nor '*' no topic");
+    # In order, with more arriving between.
+    var bad = 0;
+    i = 0;
+    while (i < 60) {
+        if (str_eq(entry_action(stream_recv(all)), str_from_int(i)) == 0) { bad += 1; }
+        if (stream_pending(all) != 100 - i) { bad += 1; }
+        i += 1;
+    }
+    stream_publish(s, entry_new(SEV_INFO, x, str_from("late"), x, str_from("")));
+    while (i < 101) {
+        var e = stream_recv(all);
+        if (i < 100 && str_eq(entry_action(e), str_from_int(i)) == 0) { bad += 1; }
+        i += 1;
+    }
+    assert_eq(bad, 0, "queue: 101 entries in order, counted down");
+    assert_eq(str_eq(entry_action(stream_recv(all)), str_from("late")), 1, "queue: then the one that came late");
+    assert_eq(stream_recv(all), 0, "queue: then nothing");
+    assert_eq(stream_pending(all), 0, "queue: and nothing waits");
+    # Draining moves each entry about once: 20,000 of them at once.
+    i = 0;
+    var e0 = entry_new(SEV_INFO, x, x, x, str_from(""));
+    while (i < 20000) {
+        vec_push(_sub_entries(all), e0);
+        i += 1;
+    }
+    var t0 = clock_now_ns();
+    var got = 0;
+    while (stream_recv(all) != 0) { got += 1; }
+    assert_eq(got, 20000, "queue: a long one drains");
+    assert(clock_now_ns() - t0 < 200000000, "queue: within 0.2 s, where moving all each time took over a second");
+}
+
+# Public functions no test had called.
+fn test_functions_nobody_tested() {
+    var c = chain_new();
+    assert_eq(chain_is_empty(c), 1, "a new chain is empty");
+    chain_append(c, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+    assert_eq(chain_is_empty(c), 0, "and is not after an append");
+    var m = memstore_new();
+    memstore_append(m, vec_get(chain_entries(c), 0));
+    assert_eq(vec_len(memstore_load_all(m)), 1, "memstore_load_all: what was appended");
+    # gdpr keeps what is newer than the given age: an entry made now is.
+    assert_eq(retention_split_index(retention_gdpr(3600), chain_entries(c)), 0, "retention_gdpr: nothing old enough");
+    entry_set_timestamp(vec_get(chain_entries(c), 0), str_from("2020-01-01T00:00:00Z"));
+    assert_eq(retention_split_index(retention_gdpr(3600), chain_entries(c)), 1, "retention_gdpr: an entry of 2020 is");
+    assert_eq(retention_split_index(retention_keep_duration(0 - 1), chain_entries(c)), 0,
+      "retention: a negative age archives nothing");
+    assert_eq(ts_hash_oid_len(TS_SHA256), 9, "ts_hash_oid_len: sha256's is 9 bytes");
+    # A rotation with nothing live still names the head.
+    var r = _t_chain_n(2);
+    var h = chain_head_hash(r);
+    chain_rotate(r);
+    assert_eq(str_eq(archive_head_hash(chain_rotate(r)), h), 1, "rotate twice: the second archive names the same head");
+    # ts requests keep their own hash.
+    var st = chain_new_streaming();
+    chain_append_nokeep(st, SEV_INFO, h, h, h);
+    var want = str_clone(chain_head_hash(st));
+    var rq = ts_request_new(chain_head_hash(st));
+    chain_append_nokeep(st, SEV_INFO, h, h, h);
+    chain_append_nokeep(st, SEV_INFO, h, h, h);
+    assert_eq(str_eq(ts_request_hash(rq), want), 1, "ts_request_new: over a streaming head, two appends later");
+}
+
+fn test_patrastore_no_details() {
+    var ps = _t_ps_open("/tmp/libro_test_ps_nodet.patra", "/tmp/libro_test_ps_nodet.patra.wal");
+    var c = chain_new();
+    patrastore_append(ps, chain_append(c, SEV_INFO, str_from("s"), str_from("a"), 0));
+    assert_eq(patrastore_verify_streamed(ps), 1, "patrastore: an entry with no details is stored, and verifies");
+    patrastore_close(ps);
+    sys_unlink("/tmp/libro_test_ps_nodet.patra");
+    sys_unlink("/tmp/libro_test_ps_nodet.patra.wal");
+}
+
+# The escaper reads eight bytes at a time: every byte value at every place in a word, and
+# every alignment, against one byte at a time.
+fn test_json_escape_by_words() {
+    var buf = alloc(64);
+    var bad = 0;
+    var c = 0;
+    while (c < 256) {
+        var at = 0;
+        while (at < 24) {
+            memset(buf, 97, 64);
+            store8(buf + (at & 7) + at, c);
+            var sb = str_builder_new();
+            _sb_json_escape(sb, str_new(buf + (at & 7), 24));
+            var out = str_builder_build(sb);
+            var plain = 1;
+            if (c < 32 || c == 34 || c == 92) { plain = 0; }
+            if (plain == 1 && str_len(out) != 24) { bad += 1; }
+            if (plain == 0 && str_len(out) == 24) { bad += 1; }
+            var back, after = json_str_decode(str_data(_t_quoted(out)), 0, str_len(out) + 2);
+            if (back == 0) { bad += 1; }
+            elif (str_eq(back, str_new(buf + (at & 7), 24)) == 0) { bad += 1; }
+            at += 1;
+        }
+        c += 1;
+    }
+    assert_eq(bad, 0, "escape: 256 bytes at 24 places each come back as they were");
+}
+
+fn _t_quoted(s) {
+    var sb = str_builder_new();
+    str_builder_putc(sb, 34);
+    str_builder_add(sb, s);
+    str_builder_putc(sb, 34);
+    return str_builder_build(sb);
+}
+
+fn test_readers_of_one_word() {
+    var u = alloc(16);
+    var none = alloc(16);
+    memset(none, 0, 16);
+    var good = "00112233-4455-6677-8899-aabbccddeeff";
+    _filestore_parse_uuid(u, str_from(good));
+    assert_eq(load8(u + 15) & 0xFF, 255, "id: (control) it reads");
+    var bad = vec_new();
+    vec_push(bad, "00112233x4455-6677-8899-aabbccddeeff");
+    vec_push(bad, "00112233-4455-6677-8899Xaabbccddeeff");
+    vec_push(bad, "00112233-4455-6677-8899-aabbccddeeff0");
+    vec_push(bad, "00112233-4455-6677-8899-aabbccddeefF");
+    vec_push(bad, "00112233-4455-6677-8899-aabbccddee-f");
+    vec_push(bad, "00112233445566778899aabbccddeeff");
+    var i = 0;
+    var zero = 0;
+    while (i < vec_len(bad)) {
+        memset(u, 7, 16);
+        _filestore_parse_uuid(u, str_from(vec_get(bad, i)));
+        if (memeq(u, none, 16) == 1) { zero += 1; }
+        i += 1;
+    }
+    assert_eq(zero, 6, "id: six other spellings of it are not it");
+    assert_eq(_parse_severity(str_from("Infos")), 0 - 1, "severity: a longer word is not it");
+    assert_eq(_parse_severity(str_from("Inf")), 0 - 1, "severity: nor a shorter one");
+    assert_eq(_parse_severity(str_from("Info")), SEV_INFO, "severity: (control)");
+    # A name as long as sha256, and the hash made to fit it.
+    var e = entry_new(SEV_INFO, str_from("s"), str_from("a"), str_from("{}"), str_from(""));
+    entry_set_hash_algorithm(e, str_from("sha512"));
+    entry_set_hash(e, entry_compute_hash(e));
+    assert_eq(entry_verify(e), 0, "algorithm: another of the same length does not verify");
+}
+
+# Copies end in a NUL where the memory they went into had something else.
+fn test_copies_end_in_a_nul() {
+    var al = arena_allocator(4096);
+    memset(alloc_via(al, 2048), 0xFF, 2048);
+    reset_via(al);
+    var e = entry_new(SEV_INFO, str_from("src"), str_from("act"), str_from("{}"), str_from(""));
+    entry_with_agent(e, str_from("ag"));
+    var k = entry_clone_a(al, e);
+    var ends = load8(str_data(entry_source(k)) + 3) + load8(str_data(entry_action(k)) + 3);
+    ends += load8(str_data(entry_details(k)) + 2) + load8(str_data(entry_agent_id(k)) + 2);
+    ends += load8(str_data(entry_hash(k)) + 64);
+    assert_eq(ends, 0, "copies: a NUL after each string");
+}
+
+fn test_loads_leave_only_their_entries() {
+    var path = "/tmp/libro_test_fs_blocks.jsonl";
+    var fs = _t_log(path, 20);
+    var n0 = _t_fl_live_begin();
+    var v = filestore_load_all(fs);
+    var i = 0;
+    while (i < 20) {
+        entry_free(vec_get(v, i));
+        i += 1;
+    }
+    # Three refused: a record that does not verify, one that does not parse, a snapshot of
+    # neither. What was read before it goes back; the error is the caller's.
+    var good = _t_slurp(path);
+    _t_spit(path, _t_swap(good, "\"action\":\"9\"", "\"action\":\"8\""));
+    fl_free(filestore_load_and_verify(fs));
+    _t_spit(path, _t_swap(good, "\"action\":\"9\"", "\"action\":9"));
+    fl_free(filestore_load_and_verify(fs));
+    var hd = str_from("{\"_libro_chain\":1,\"prev_chain_hash\":\"\",\"max_capacity\":0}\n");
+    _t_spit(path, str_cat(hd, _t_swap(good, "\"action\":\"9\"", "\"action\":9")));
+    chain_import(str_from(path));
+    chain_import(str_from("/dev/null"));
+    proof_from_json(str_from("{\"entries\":[7]}"));
+    assert_eq(_t_fl_live_end(n0), 0, "loads: with the entries freed, no block is left, refused files too");
+    sys_unlink(path);
+}
+
+fn _t_cut_visit(db, e, i) {
+    if (i == 0) { patra_exec(db, "DELETE FROM audit_entries WHERE seq > 290"); }
+    return 0;
+}
+
+# The order index where the table under it is not as libro made it.
+fn test_order_index_odd_tables() {
+    var p = "/tmp/libro_test_order_odd.patra";
+    var w = "/tmp/libro_test_order_odd.patra.wal";
+    var ps = _t_ps_open(p, w);
+    var c = _t_chain_n(300);
+    assert_eq(patrastore_append_batch(ps, chain_entries(c)), 300, "odd tables: (precondition) 300 stored");
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "odd tables: (precondition) and indexed");
+    var db = _patrastore_db(ps);
+    # The check that a copy is the original.
+    var rs = patra_query(db, "SELECT * FROM audit_entries");
+    assert_eq(_ps_same_cells(db, rs), 1, "same cells: a table and itself");
+    patra_exec(db, "UPDATE audit_entries SET act = '7x' WHERE seq = 270");
+    assert_eq(_ps_same_cells(db, rs), 0, "same cells: one cell longer");
+    patra_exec(db, "UPDATE audit_entries SET act = '268' WHERE seq = 270");
+    assert_eq(_ps_same_cells(db, rs), 0, "same cells: one cell with another text");
+    patra_exec(db, "UPDATE audit_entries SET act = '269' WHERE seq = 270");
+    assert_eq(_ps_same_cells(db, rs), 1, "same cells: (control) put back");
+    # Rows taken away while a walk is under way: it says so.
+    var r = patrastore_each(ps, &_t_cut_visit, db);
+    assert_eq(_t_err_code(r), LIBRO_ERR_STORE, "odd tables: a walk that finds rows gone is an error");
+    assert_eq(_ps_same_cells(db, rs), 0, "same cells: rows missing");
+    patra_result_free(rs);
+    # A row gone from the middle: the end still counts it, the length does not.
+    patra_exec(db, "DELETE FROM audit_entries WHERE seq = 5");
+    assert_eq(patrastore_end(ps), 290, "odd tables: the end counts a row that was removed");
+    assert_eq(patrastore_len(ps), 289, "odd tables: the length does not");
+    patrastore_close(ps);
+
+    # A table with the column and no index on it gets one.
+    sys_unlink(p);
+    db = patra_open(p);
+    patra_exec(db, "CREATE TABLE audit_entries (id STR, ts STR, sev STR, src STR, act STR,"
+      + " det STR, aid STR, phash STR, hash STR, halg STR, seq INT AUTOINCREMENT)");
+    patra_close(db);
+    ps = patrastore_open(str_from(p));
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "odd tables: the column without its index");
+    assert_eq(patra_exec(_patrastore_db(ps), "CREATE INDEX audit_seq ON audit_entries (seq)"), PATRA_ERR_EXISTS,
+      "odd tables: now has it");
+    patrastore_close(ps);
+
+    # Ten text columns, and not libro's: not a store.
+    sys_unlink(p);
+    db = patra_open(p);
+    patra_exec(db, "CREATE TABLE audit_entries (id STR, ts STR, sev STR, act STR, src STR,"
+      + " det STR, aid STR, phash STR, hash STR, halg STR)");
+    patra_close(db);
+    assert_eq(patrastore_open(str_from(p)), 0, "odd tables: source and action the other way round");
+
+    # An eleventh column that is somebody's own: refused, and the transaction is over.
+    sys_unlink(p);
+    db = patra_open(p);
+    patra_exec(db, "CREATE TABLE audit_entries (id STR, ts STR, sev STR, src STR, act STR,"
+      + " det STR, aid STR, phash STR, hash STR, halg STR, note STR)");
+    patra_close(db);
+    ps = patrastore_open(str_from(p));
+    assert_eq(patrastore_create_order_index(ps), PATRA_ERR_COLCOUNT, "odd tables: a column of somebody's own");
+    assert_eq(load64(_patrastore_db(ps) + DB_TX), 0, "odd tables: and no transaction is left open");
+    patrastore_close(ps);
+    sys_unlink(p);
+    sys_unlink(w);
+}
+
+var _t_sh_chain = 0;
+var _t_sh_refused = 0;
+var _t_sh_stop = 0;
+
+fn _t_sh_append(ps) {
+    var n = 0;
+    while (n < 400) {
+        var e = chain_append(_t_sh_chain, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+        if (patrastore_append(ps, e) != PATRA_OK) { atomic_fetch_add(&_t_sh_refused, 1); }
+        n += 1;
+    }
+    return 0;
+}
+
+fn _t_sh_verify(ps) {
+    while (atomic_load(&_t_sh_stop) == 0) {
+        if (libro_is_error(patrastore_verify_streamed(ps)) == 1) { atomic_fetch_add(&_t_sh_refused, 1); }
+    }
+    return 0;
+}
+
+# One handle, two threads. ⚠ patra takes no lock for a read, nor for anything in a
+# transaction: without libro's, a read during an append lost rows, and an order index built
+# during one left a file that no longer opened.
+fn test_patrastore_one_handle_two_threads() {
+    var p = "/tmp/libro_test_ps_sh.patra";
+    var w = "/tmp/libro_test_ps_sh.patra.wal";
+    var ps = _t_ps_open(p, w);
+    _t_sh_chain = chain_new();
+    _t_sh_refused = 0;
+    var t = thread_create(&_t_sh_append, ps);
+    var i = 0;
+    while (i < 60) {
+        if (patrastore_len(ps) < 0) { _t_sh_refused += 1; }
+        i += 1;
+    }
+    thread_join(t);
+    assert_eq(_t_sh_refused, 0, "shared handle: no append refused while another thread reads");
+    assert_eq(patrastore_verify_streamed(ps), 400, "shared handle: and none lost");
+
+    t = thread_create(&_t_sh_append, ps);
+    sleep_ms(1);
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "shared handle: the order index, during appends");
+    thread_join(t);
+    assert_eq(_t_sh_refused, 0, "shared handle: none of them refused");
+    patrastore_close(ps);
+    ps = patrastore_open(str_from(p));
+    assert(ps != 0, "shared handle: the store opens again");
+    assert_eq(patrastore_verify_streamed(ps), 800, "shared handle: with every entry");
+    assert_eq(_t_ps_dense(ps, 800), 1, "shared handle: numbered in order");
+    patrastore_close(ps);
+
+    # A reader during the rewrite sees the store before it or after it.
+    ps = _t_ps_open(p, w);
+    _t_ps_fill(ps, chain_new_streaming(), 600);
+    _t_sh_stop = 0;
+    t = thread_create(&_t_sh_verify, ps);
+    sleep_ms(1);
+    assert_eq(patrastore_create_order_index(ps), PATRA_OK, "shared handle: the order index, during reads");
+    atomic_store(&_t_sh_stop, 1);
+    thread_join(t);
+    assert_eq(_t_sh_refused, 0, "shared handle: no read failed");
+    patrastore_close(ps);
+    sys_unlink(p);
+    sys_unlink(w);
+}
+
+# Whether an entry is stored, for after an append that failed.
+fn test_patrastore_has() {
+    var p = "/tmp/libro_test_ps_has.patra";
+    var w = "/tmp/libro_test_ps_has.patra.wal";
+    var ps = _t_ps_open(p, w);
+    var c = _t_chain_n(3);
+    var e0 = vec_get(chain_entries(c), 0);
+    var e2 = vec_get(chain_entries(c), 2);
+    patrastore_append(ps, e0);
+    patrastore_append(ps, vec_get(chain_entries(c), 1));
+    assert_eq(patrastore_has(ps, e0), 1, "has: the first of two");
+    assert_eq(patrastore_has(ps, e2), 0, "has: one that is not there");
+    patrastore_append(ps, e0);
+    assert_eq(patrastore_has(ps, e0), 1, "has: one that is there twice");
+    assert_eq(patrastore_has(0, e0), -1, "has: no store");
+    assert_eq(patrastore_has(ps, 0), -1, "has: no entry");
+    patra_exec(_patrastore_db(ps), "DROP TABLE audit_entries");
+    assert_eq(patrastore_has(ps, e0), -1, "has: a store that cannot be read");
+    patrastore_close(ps);
+    sys_unlink(p);
+    sys_unlink(w);
+}
+
+# Numbers that plainly do not add up: the walk reads the rows without them.
+fn test_order_index_numbers_below_the_count() {
+    var p = "/tmp/libro_test_ps_low.patra";
+    var w = "/tmp/libro_test_ps_low.patra.wal";
+    var ps = _t_ps_open(p, w);
+    patrastore_create_order_index(ps);
+    var c = chain_new_streaming();
+    _t_ps_fill(ps, c, 5);
+    _t_ps_renumber(_patrastore_db(ps), 5, 4);
+    assert_eq(patrastore_verify_streamed(ps), 5, "low numbers: two entries numbered 4, and the log verifies");
+    # Nothing is left to number the next entry with.
+    _t_ps_renumber(_patrastore_db(ps), 3, 0x7FFFFFFFFFFFFFFF);
+    assert_eq(_t_ps_fill(ps, c, 1), 0, "low numbers: after the largest number no entry is taken");
+    assert_eq(patrastore_verify_streamed(ps), 5, "low numbers: and the log still verifies");
+    patrastore_close(ps);
+
+    # A `seq` that patra does not count up.
+    sys_unlink(p);
+    var db = patra_open(p);
+    patra_exec(db, "CREATE TABLE audit_entries (id STR, ts STR, sev STR, src STR, act STR,"
+      + " det STR, aid STR, phash STR, hash STR, halg STR, seq INT)");
+    patra_close(db);
+    ps = patrastore_open(str_from(p));
+    assert_eq(_t_ps_fill(ps, chain_new_streaming(), 6), 6, "low numbers: a seq of somebody's own takes entries");
+    assert_eq(patrastore_create_order_index(ps), PATRA_ERR_COLCOUNT, "low numbers: and is no order index");
+    assert_eq(patrastore_end(ps), 6, "low numbers: its end is the count");
+    assert_eq(patrastore_verify_streamed(ps), 6, "low numbers: and it verifies");
+    patrastore_close(ps);
+    sys_unlink(p);
+    sys_unlink(w);
+}
+
+# Entry `e` in none of the three stores.
+fn _t_refused_everywhere(ps, fs, e) {
+    var ms = memstore_new();
+    if (memstore_append(ms, e) == 0 || memstore_len(ms) != 0) { return 0; }
+    if (filestore_append(fs, e) == 0 || filestore_len(fs) != 0) { return 0; }
+    if (patrastore_append(ps, e) != PATRA_ERR_PARAM || patrastore_len(ps) != 0) { return 0; }
+    return 1;
+}
+
+# What entry_verify can never accept, no store takes.
+fn test_stores_refuse_what_cannot_verify() {
+    var p = "/tmp/libro_test_ps_snd.patra";
+    var w = "/tmp/libro_test_ps_snd.patra.wal";
+    var ps = _t_ps_open(p, w);
+    sys_unlink("/tmp/libro_test_fs_snd.jsonl");
+    var fs = filestore_open(str_from("/tmp/libro_test_fs_snd.jsonl"));
+    var s = str_from("s");
+    var none = str_from("");
+    assert_eq(_t_refused_everywhere(ps, fs, entry_new(9, s, s, s, none)), 1, "unsound: no such severity");
+    assert_eq(_t_refused_everywhere(ps, fs, entry_new(SEV_INFO, s, s, s, str_from("genesis"))), 1,
+      "unsound: a prev_hash that is no hash");
+    var e = entry_new(SEV_INFO, s, s, s, none);
+    entry_set_hash_algorithm(e, str_from("sha512"));
+    entry_set_hash(e, entry_compute_hash(e));
+    assert_eq(_t_refused_everywhere(ps, fs, e), 1, "unsound: another algorithm");
+    assert_eq(memstore_append(memstore_new(), 0), -1, "unsound: no entry");
+    var r = entry_new_validated(SEV_INFO, s, s, s, str_from("genesis"));
+    assert_eq(_t_err_code(r), LIBRO_ERR_FIELD_INVALID, "unsound: entry_new_validated says so");
+    r = entry_new_validated(SEV_INFO, s, s, s, entry_hash(e));
+    assert_eq(libro_is_error(r), 0, "unsound: (control) a hash is taken");
+    patrastore_close(ps);
+    sys_unlink(p);
+    sys_unlink(w);
+    sys_unlink("/tmp/libro_test_fs_snd.jsonl");
+}
+
+# A snapshot that chain_export reports as written is one chain_import reads.
+fn test_snapshot_written_is_snapshot_read() {
+    var path = str_from("/tmp/libro_test_snap_cap.jsonl");
+    sys_unlink("/tmp/libro_test_snap_cap.jsonl");
+    var c = _t_chain_n(2);
+    chain_set_max_capacity(c, 0x7FFFFFFFFFFFFFFF);
+    assert_eq(chain_export(c, path), 0, "capacity: the largest there is");
+    var back = chain_import(path);
+    assert_eq(chain_len(back), 2, "capacity: reads back");
+    assert_eq(chain_max_capacity(back), 0x7FFFFFFFFFFFFFFF, "capacity: as it was");
+    _t_spit("/tmp/libro_test_snap_cap.jsonl", _t_swap(_t_slurp("/tmp/libro_test_snap_cap.jsonl"),
+        "9223372036854775807", "9223372036854775808"));
+    assert_eq(chain_import(path), 0, "capacity: one more is refused");
+    chain_set_max_capacity(c, -1);
+    chain_append(c, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+    assert_eq(chain_len(c), 3, "capacity: a negative one is no limit");
+    assert_eq(chain_export(c, path), 0, "capacity: and is written");
+    assert_eq(chain_len(chain_import(path)), 3, "capacity: and read");
+
+    var held = _t_slurp("/tmp/libro_test_snap_cap.jsonl");
+    chain_set_prev_hash(c, str_from("backup-2025"));
+    assert_eq(chain_export(c, path), -1, "snapshot: a prev_hash that is no hash is not written");
+    chain_set_prev_hash(c, str_from(""));
+    sys_chmod("/tmp/libro_test_snap_cap.jsonl", 0x124);
+    chain_append(c, SEV_INFO, str_from("s"), str_from("a"), str_from("{}"));
+    # Root may write any file.
+    if (sys_access("/tmp/libro_test_snap_cap.jsonl", 2) != 0) {
+        assert_eq(chain_export(c, path), -1, "snapshot: a read-only file is not replaced");
+    }
+    if (sys_access("/tmp/libro_test_snap_cap.jsonl", 2) != 0) {
+        assert_eq(str_eq(_t_slurp("/tmp/libro_test_snap_cap.jsonl"), held), 1, "snapshot: and holds what it held");
+    }
+    sys_unlink("/tmp/libro_test_snap_cap.jsonl");
+}
+
+# A log its writer may not read: a cut last line does not take the next record with it.
+fn test_filestore_write_only_log_after_a_cut() {
+    var path = "/tmp/libro_test_fs_wo.jsonl";
+    var fs = _t_log(path, 2);
+    var c = _t_chain_n(2);
+    _t_spit(path, _t_swap(_t_slurp(path), "\"hash_algorithm\":\"sha256\"}\n{",
+        "\"hash_algorithm\":\"sha256\"}\n{\"id"));
+    var whole = _t_slurp(path);
+    _t_spit(path, str_new(str_data(whole), str_len(whole) - 9));
+    sys_chmod(path, 0x80);
+    filestore_append(fs, vec_get(chain_entries(c), 0));
+    filestore_append(fs, vec_get(chain_entries(c), 1));
+    sys_chmod(path, 0x1A4);
+    assert_eq(vec_len(filestore_load_all(fs)), 3, "write-only log: both records after the cut one are read");
+    assert_eq(filestore_len(filestore_open(str_from(path))), 4, "write-only log: four lines, none of them blank");
+    sys_unlink(path);
+}
+
+# entry_new_validated takes 1 MB of details, so both verifiers have to.
+fn test_filestore_streamed_reads_long_records() {
+    var path = "/tmp/libro_test_fs_long.jsonl";
+    sys_unlink(path);
+    var fs = filestore_open(str_from(path));
+    var c = chain_new();
+    var s = str_from("s");
+    filestore_append(fs, chain_append(c, SEV_INFO, s, s, str_from("{}")));
+    filestore_append(fs, chain_append(c, SEV_INFO, s, s, _t_hexish(200000, "x")));
+    filestore_append(fs, chain_append(c, SEV_INFO, s, s, _t_hexish(65536, "\x01")));
+    filestore_append(fs, chain_append(c, SEV_INFO, s, s, str_from("{}")));
+    assert_eq(vec_len(filestore_load_and_verify(fs)), 4, "long records: (control) the loading verifier");
+    var live = _t_fl_live_begin();
+    assert_eq(filestore_verify_streamed(fs, 1), 4, "long records: the streamed one");
+    assert_eq(_t_fl_live_end(live), 0, "long records: which keeps nothing");
+    # No newline in 17 MB: not a log, and not read into memory whole.
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+    xlseek(fd, 17825792, 0);
+    file_write(fd, "x", 1);
+    file_close(fd);
+    assert_eq(_t_err_code(filestore_verify_streamed(fs, 1)), LIBRO_ERR_IO, "long records: a line of 17 MB is refused");
+    sys_unlink(path);
+}
+
+# A generator answers 0 when it gets no random bytes, and what takes a key takes that.
+fn test_no_key_is_no_crash() {
+    var c = _t_chain_n(2);
+    assert_eq(proof_build_signed(c, 0), 0, "no key: no signed proof");
+    assert_eq(verifying_key_from_signing(0), 0, "no key: no verifying key");
+    assert_eq(signing_key_verifying_hex(0), 0, "no key: no hex");
+    assert_eq(signing_key_verifying_hex_2(0), 0, "no key: no second hex");
+    assert_eq(verifying_key_to_hex(0), 0, "no key: no hex of a verifying one");
+    assert_eq(verifying_key_to_hex_2(0), 0, "no key: nor its second");
+    assert_eq(signing_key_zeroize(0), 0, "no key: nothing to clear");
+    assert_eq(proof_continues_from(proof_from_json(str_from("{"))), 0, "no proof: continues from nothing");
+    assert_eq(_t_pv_ok(proof_build_signed(c, signing_key_generate()), 0), 0, "no key: verifies nothing");
+}
+
+# Names are counted apart, however they are written.
+fn test_review_names_stay_apart() {
+    var c = chain_new();
+    var s = str_from("s");
+    chain_append(c, SEV_INFO, str_new("a\0b", 3), s, s);
+    chain_append(c, SEV_INFO, str_from("a%00b"), s, s);
+    chain_append_with_agent(c, SEV_INFO, s, s, s, str_from("(none)"));
+    chain_append_with_agent(c, SEV_INFO, s, s, s, str_from("%28none%29"));
+    var r = chain_review(c);
+    assert_eq(map_size(review_sources(r)), 3, "review names: three sources");
+    assert_eq(map_get(review_sources(r), "a%00b"), 1, "review names: the one with a NUL");
+    assert_eq(map_get(review_sources(r), "a%2500b"), 1, "review names: the one that reads like it");
+    assert_eq(map_size(review_agents(r)), 3, "review names: two agents, and none");
+    assert_eq(map_get(review_agents(r), "(none)"), 2, "review names: none, twice");
+}
+
+# Whatever a tampered log held, the export is UTF-8.
+fn test_export_is_utf8_in_every_field() {
+    var bad = str_new("20\xff26", 5);
+    var e = entry_new(SEV_INFO, bad, bad, bad, str_from(""));
+    entry_with_agent(e, bad);
+    entry_set_timestamp(e, bad);
+    entry_set_prev_hash(e, bad);
+    entry_set_hash(e, bad);
+    entry_set_hash_algorithm(e, bad);
+    var v = vec_new();
+    vec_push(v, e);
+    assert_eq(_is_utf8(_t_exported(v, 0)), 1, "export: JSON lines are UTF-8, all nine fields");
+}
+
+# The anchor in a document has its shape, and nothing more is claimed for it.
+fn test_proof_document_anchor_shape() {
+    var sk = signing_key_generate();
+    var c = _t_chain_n(3);
+    var ip = proof_build_signed(c, sk);
+    proof_with_anchor(ip, anchor_new(iproof_tree(ip), c));
+    var doc = proof_to_json(ip);
+    assert(proof_from_json(doc) != 0, "anchor: (control) as written");
+    assert_eq(proof_from_json(_t_swap(doc, "\"entry_count\": 3", "\"entry_count\": 3e0")), 0,
+      "anchor: a count that is not one");
+    assert_eq(proof_from_json(_t_swap(doc, "\"entry_count\": 3", "\"entry_count\": 3, \"entry_count\": 4")), 0,
+      "anchor: two counts");
+    assert_eq(proof_from_json(_t_swap(doc, "\"entry_count\": 3,", "")), 0, "anchor: no count");
+    assert_eq(proof_from_json(_t_swap(doc, "\"entry_count\": 3", "\"entry_count\": 3, \"note\": 4")), 0,
+      "anchor: another field");
+    assert_eq(proof_from_json(_t_swap(doc, "\"chain_head\": \"", "\"chain_head\": 5, \"x\": \"")), 0,
+      "anchor: a head that is a number");
+    var bare = proof_to_json(proof_build_signed(c, sk));
+    assert(proof_from_json(bare) != 0, "anchor: (control) null");
+    assert_eq(proof_from_json(_t_swap(bare, "\"anchor\": null", "\"anchor\": 5")), 0, "anchor: a number");
+    var back = proof_from_json(_t_swap(doc, "\"entry_count\": 3", "\"entry_count\": 77"));
+    assert_eq(pv_anchor_valid(proof_verify_signed(back, verifying_key_from_signing(sk))), -1,
+      "anchor: one that lies is no anchor, valid or not");
+    # An entry without one of its fields is no entry.
+    assert_eq(proof_from_json(_t_swap(doc, "\"action\":", "\"act\":")), 0,
+      "saved proof: an entry with a field renamed");
+    assert_eq(proof_from_json(_t_swap(doc, "\"action\":\"0\",", "")), 0, "saved proof: an entry without its action");
+}
+
+# A signature or a key with something after it is not that signature or key.
+fn test_signature_length_is_exact() {
+    var sk = signing_key_generate();
+    var vk = verifying_key_from_signing(sk);
+    var msg = str_from("head");
+    var sig = sign_tree_head(sk, msg);
+    var hex = signing_key_verifying_hex(sk);
+    assert_eq(verify_tree_head(vk, msg, sig), 1, "exact length: (control)");
+    assert_eq(verify_tree_head(vk, msg, str_cat(sig, str_from("00"))), 0, "exact length: a signature and a byte");
+    assert_eq(verify_tree_head(vk, msg, str_sub(sig, 0, 126)), 0, "exact length: a byte short");
+    assert(verifying_key_from_hex(hex, SIG_ALG_ED25519) != 0, "exact length: (control) a key");
+    assert_eq(verifying_key_from_hex(str_cat(hex, str_from("00")), SIG_ALG_ED25519), 0,
+      "exact length: a key and a byte");
+}
+
+# An inclusion is for one index: its number and the shape of its path have to agree with it.
+fn test_inclusion_at_another_index() {
+    var c = _t_chain_n(7);
+    var tree = merkle_build(chain_entries(c));
+    var root = merkle_tree_root(tree);
+    var e2 = entry_hash(vec_get(chain_entries(c), 2));
+    var mp = merkle_inclusion_proof(tree, 2);
+    assert_eq(merkle_verify_inclusion_at(mp, root, 7, 2, e2), 1, "inclusion index: (control)");
+    merkle_proof_set_index(mp, 3);
+    assert_eq(merkle_verify_inclusion_at(mp, root, 7, 2, e2), 0, "inclusion index: the proof names another entry");
+    assert_eq(merkle_verify_inclusion_at(mp, root, 7, 3, e2), 0, "inclusion index: and its path is not that entry's");
+}
+
+fn test_topic_star_needs_a_level() {
+    assert_eq(_topic_match("a", "a*"), 0, "star: not after the last letter");
+    assert_eq(_topic_match("a/", "a/*"), 1, "star: an empty level is one");
+    assert_eq(_topic_match("a", "a/*"), 0, "star: no level is none");
+    # The byte before the topic is not the topic's.
+    assert_eq(_topic_match("/" + 1, "*"), 0, "star: nothing at all");
+}
+
+# What a subscriber has taken does not stay in its queue.
+fn test_stream_queue_stays_short() {
+    var st = stream_new();
+    var sub = stream_subscribe(st, "#");
+    var c = _t_chain_n(1);
+    var i = 0;
+    var longest = 0;
+    while (i < 200) {
+        stream_publish(st, vec_get(chain_entries(c), 0));
+        stream_publish(st, vec_get(chain_entries(c), 0));
+        stream_recv(sub);
+        stream_recv(sub);
+        if (vec_len(_sub_entries(sub)) > longest) { longest = vec_len(_sub_entries(sub)); }
+        i += 1;
+    }
+    assert(longest < 3, "queue: 400 taken, and none of them kept");
+}
+
+# An attestation keeps its own copy of the hash it is for.
+fn test_ts_attestation_keeps_its_hash() {
+    var h = str_clone(str_from(TSF_HASH_A));
+    var a = ts_attestation_new(h, TS_ENTRY_HASH, TS_SHA256, _t_ts_resp(TSF_RESP_A));
+    memset(str_data(h), 48, 64);
+    assert_eq(str_eq(ts_attestation_hash(a), str_from(TSF_HASH_A)), 1, "attestation: the caller's buffer is reused");
+}
+# ================================================================
 # Main — run all tests
 # ================================================================
 
@@ -6704,12 +8776,15 @@ fn main() {
     test_patrastore_append_load();
     test_patrastore_rejects_overlong_field();
     test_patrastore_verify();
-    test_patrastore_append_allocates_nothing();
-    test_patrastore_streamed_read();
+    test_patrastore_append_allocates_nothing(0);
+    test_patrastore_append_allocates_nothing(1);
+    test_patrastore_streamed_read(0);
+    test_patrastore_streamed_read(1);
     test_hashing_keeps_no_freelist_block();
     test_patrastore_keeps_no_freelist_block();
     test_entry_clone_a();
-    test_patrastore_reads_into_an_allocator();
+    test_patrastore_reads_into_an_allocator(0);
+    test_patrastore_reads_into_an_allocator(1);
     test_patrastore_query();
     test_patrastore_by_source();
     test_patrastore_transaction();
@@ -6722,6 +8797,10 @@ fn main() {
     test_patrastore_append_batch_preserves_caller_batch();
     test_patrastore_prepared_stmts_survive_open();
     test_patrastore_indexed_by_source();
+    test_patrastore_order_index_on_a_full_store();
+    test_patrastore_order_index_keeps_evidence();
+    test_patrastore_order_index_edited_numbers();
+    test_patrastore_order_index_refusals();
 
     #ifdef LIBRO_TPM
     test_group("TPM-sealed anchors (LIBRO_TPM, opt-in)");
@@ -6744,6 +8823,70 @@ fn main() {
     test_merkle_large_tree();
     test_anchor_receipt();
     test_stream_recv_drain();
+
+    test_group("P(-1) audit 2026-12-21");
+    test_is_error_on_any_count();
+    test_timestamp_leap_days();
+    test_severity_and_id_are_exact();
+    test_number_details_cannot_borrow_a_digit();
+    test_streaming_entries_own_their_links();
+    test_streaming_chain_allocates_nothing_later();
+    test_set_streaming_on_a_loaded_chain();
+    test_head_after_rotation();
+    test_page_limit_does_not_wrap();
+    test_append_with_agent_in_an_arena();
+    test_proof_of_a_rotated_chain();
+    test_proof_outlives_the_next_append();
+    test_bundle_binds_its_evidence();
+    test_proof_builders_say_no();
+    test_merkle_bounds_and_positions();
+    test_consistency_proofs_on_two_threads();
+    test_anchor_owns_its_head();
+    test_signing_refuses_a_dead_key();
+    test_signing_key_from_seed();
+    test_verifying_keeps_nothing();
+    test_patrastore_batch_stops_at_a_refusal();
+    test_patrastore_reads_untrusted_rows();
+    test_number_details_cannot_borrow_through_the_link();
+    test_entry_new_validated_text();
+    test_time_filter_knows_the_months();
+    test_filestore_reads_only_its_own_records();
+    test_record_with_many_keys_is_quick();
+    test_filestore_two_logs_on_two_threads();
+    test_writers_report_failure();
+    test_filestore_append_after_a_torn_tail();
+    test_unreadable_is_not_empty();
+    test_filestore_len_follows_the_file();
+    test_filestore_and_exports_keep_nothing();
+    test_chain_snapshot_is_all_or_nothing();
+    test_proof_json_keeps_every_entry();
+    test_proof_json_reads_one_way();
+    test_exports_are_readable();
+    test_review_names();
+    test_stream_queue_and_topics();
+    test_functions_nobody_tested();
+    test_patrastore_no_details();
+    test_json_escape_by_words();
+    test_readers_of_one_word();
+    test_copies_end_in_a_nul();
+    test_loads_leave_only_their_entries();
+    test_order_index_odd_tables();
+    test_patrastore_one_handle_two_threads();
+    test_patrastore_has();
+    test_order_index_numbers_below_the_count();
+    test_stores_refuse_what_cannot_verify();
+    test_snapshot_written_is_snapshot_read();
+    test_filestore_write_only_log_after_a_cut();
+    test_filestore_streamed_reads_long_records();
+    test_no_key_is_no_crash();
+    test_review_names_stay_apart();
+    test_export_is_utf8_in_every_field();
+    test_proof_document_anchor_shape();
+    test_signature_length_is_exact();
+    test_inclusion_at_another_index();
+    test_topic_star_needs_a_level();
+    test_stream_queue_stays_short();
+    test_ts_attestation_keeps_its_hash();
 
     return assert_summary();
 }

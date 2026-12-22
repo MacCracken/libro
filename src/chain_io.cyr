@@ -4,152 +4,139 @@
 #   Line 0:   meta  → {"_libro_chain":1,"prev_chain_hash":"…","max_capacity":N}
 #   Lines 1+: entries — same shape as FileStore JSONL (reuses the helper).
 #
-# Reuses `_filestore_entry_json` + `_filestore_parse_entry` from
-# file_store.cyr, so this file must be included after it. Requires
-# `lib/io.cyr` (`file_open`/`file_read`/`file_write`/`file_close`).
+# Reuses the record writer and reader of file_store.cyr, so this file must be
+# included after it. Requires `lib/io.cyr`.
 #
 # Overflow archives are NOT serialized — callers wanting full persistence
 # across rotations should drive a FileStore or patra store directly.
 
-# Entry-count cache for round-trip validation without re-reading the file.
+# What chain_import_count answers: the last import's count, on any thread. chain_len of
+# the chain it returned is the same number, and that chain's own.
 var _ci_last_imported = 0;
 
-# Write the chain's live entries + metadata to `path`. Truncates.
-# Returns 0 on success, -1 on open failure.
+# Write the chain's live entries + metadata to `path`. 0, or -1 with the file that was
+# there untouched.
+#
+# ⚠ The snapshot is written beside `path`, synced, and renamed over it (2.15.0). It was
+# written into `path` itself, truncated first, and no write was checked: a full disk took
+# the last good snapshot and answered 0. So `path` is a file, not a device or a pipe, its
+# directory must be writable, a symlink there is replaced, and its name must leave room
+# for the temporary one's ending. A file that may not be written is refused, as before.
+#
+# ⚠ Refused too: a chain whose prev_hash is not a hash, which chain_set_prev_hash allows
+# and chain_import does not. Its entries would not verify.
 fn chain_export(c, path) {
     sakshi_info("chain_io: export", 16);
-    var cpath = _entry_to_cstr(path);
-    var fd = file_open(cpath, O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
-    if (fd < 0) {
-        sakshi_error("chain_io: export open failed", 28);
+    if (_is_link(chain_prev_hash(c)) == 0) {
+        sakshi_error("chain_io: export refused, prev_hash is not a hash", 49);
         return -1;
     }
-
-    # Header line — meta
-    var hdr = str_builder_new();
-    str_builder_add_cstr(hdr, "{\"_libro_chain\":1,\"prev_chain_hash\":\"");
-    var prev = chain_prev_hash(c);
-    if (prev != 0) {
-        str_builder_add(hdr, prev);
+    var cpath = _entry_to_cstr(path);
+    # A rename asks only for the directory. EACCES and EROFS alone: no file yet is no refusal.
+    var may = sys_access(cpath, 2);
+    if (may == -13 || may == -30) {
+        sakshi_error("chain_io: export refused, the file is read-only", 47);
+        return -1;
     }
-    str_builder_add_cstr(hdr, "\",\"max_capacity\":");
-    str_builder_add_int(hdr, chain_max_capacity(c));
-    str_builder_add_cstr(hdr, "}\n");
-    var hline = str_builder_build(hdr);
-    file_write(fd, str_data(hline), str_len(hline));
-
-    # Entry lines
+    var cap = chain_max_capacity(c);
+    if (cap < 0) { cap = 0; }
+    var sb = _sb_scratch_sized(chain_len(c) * 512);
+    str_builder_add_cstr(sb, "{\"_libro_chain\":1,\"prev_chain_hash\":\"");
+    _sb_json_escape(sb, chain_prev_hash(c));
+    str_builder_add_cstr(sb, "\",\"max_capacity\":");
+    str_builder_add_int(sb, cap);
+    str_builder_add_cstr(sb, "}\n");
     var entries = chain_entries(c);
     var n = vec_len(entries);
     var i = 0;
     while (i < n) {
-        var e = vec_get(entries, i);
-        var sb = str_builder_new();
-        _filestore_entry_json(sb, e);
-        str_builder_add_cstr(sb, "\n");
-        var line = str_builder_build(sb);
-        file_write(fd, str_data(line), str_len(line));
+        _filestore_entry_json(sb, vec_get(entries, i));
+        str_builder_putc(sb, 10);
         i += 1;
     }
-
-    file_close(fd);
+    var r = file_write_atomic(cpath, _sb_data(sb), _sb_len(sb));
+    _sb_scratch_free(sb);
+    if (r < 0) {
+        sakshi_error("chain_io: export not written", 28);
+        return -1;
+    }
     return 0;
 }
 
 # Read a chain back from a file written by chain_export. Returns a new
-# AuditChain pointer, or 0 on failure (missing/invalid header, or an entry
-# record that does not parse).
+# AuditChain pointer, or 0 on failure: a file that cannot be read or is empty, a missing
+# or invalid header, or an entry record that does not parse.
+#
+# ⚠ It reads; it does not verify. chain_verify(c) does.
 fn chain_import(path) {
     sakshi_info("chain_io: import", 16);
-    var cpath = _entry_to_cstr(path);
-    var fd = file_open(cpath, O_RDONLY, 0);
+    _ci_last_imported = 0;
+    var fd = file_open(_entry_to_cstr(path), O_RDONLY, 0);
     if (fd < 0) {
         sakshi_error("chain_io: import open failed", 28);
         return 0;
     }
-
-    var fsize = _fs_file_size(fd);
-    if (fsize < 0) { fsize = 0; }
-    xlseek(fd, 0, 0);   # back to SEEK_SET after the size probe
-    var buf = alloc(fsize + 1);
-    var total = 0;
-    var done = 0;
-    while (done == 0) {
-        var n = file_read(fd, buf + total, (fsize + 1) - total);
-        if (n <= 0) { done = 1; } else { total = total + n; }
-    }
+    var buf, total = _fs_read_all(fd);
     file_close(fd);
+    if (buf == 0) {
+        sakshi_error("chain_io: import read failed", 28);
+        return 0;
+    }
 
     var c = chain_new();
-    var pos = 0;
-    var line_idx = 0;
-    _ci_last_imported = 0;
-
-    while (pos < total) {
-        var eol = pos;
-        while (eol < total && (load8(buf + eol) & 0xFF) != 10) { eol += 1; }
-        var line_len = eol - pos;
-        if (line_len > 0) {
-            # Clone the line off the shared read buffer before parse —
-            # json_parse creates Str views pointing into the raw bytes.
-            var line_str = str_clone(str_new(buf + pos, line_len));
-            if (line_idx == 0) {
-                # 2.8.11 — the header line's parse result is CHECKED. Its
-                # doc comment promises "0 on failure (missing/invalid
-                # header)" and it never did: _chain_import_apply_meta's
-                # return was discarded, and line 0 had already been consumed
-                # as a header. A plain FileStore JSONL (same entry shape, no
-                # header) therefore imported with its GENESIS ENTRY SILENTLY
-                # EATEN, and the loose verify_chain — which only checks
-                # linkage for i > 0 — called the truncated result valid.
-                if (_chain_import_apply_meta(c, line_str) != 0) {
-                    sakshi_error("chain_io: import missing or invalid header", 42);
-                    return 0;
-                }
-            } else {
-                # 2.11.3 — a record that does not parse fails the import, as a
-                # bad header does. It was skipped, so a snapshot whose LAST
-                # record had been broken imported one entry short and the
-                # chain_verify that follows an import called it valid.
-                var e = _filestore_parse_entry(line_str);
-                if (e == 0) {
-                    sakshi_error("chain_io: import record does not parse", 38);
-                    return 0;
-                }
-                vec_push(chain_entries(c), e);
-            }
-            line_idx += 1;
+    var ok = 0;
+    var pos, eol = _fs_line(buf, 0, total);
+    # 2.8.11 — the header line's parse result is CHECKED. A plain FileStore JSONL (same
+    # entry shape, no header) imported with its GENESIS ENTRY SILENTLY EATEN, and the
+    # loose verify_chain of the day called the truncated result valid.
+    if (pos >= 0) { ok = _chain_import_header(c, buf + pos, eol - pos); }
+    if (ok == 0) { sakshi_error("chain_io: import missing or invalid header", 42); }
+    var blk[248];
+    while (ok == 1 && pos >= 0) {
+        var at, end = _fs_line(buf, eol, total);
+        pos = at;
+        eol = end;
+        if (at >= 0) {
+            # 2.11.3 — a record that does not parse fails the import, as a
+            # bad header does. It was skipped, so a snapshot whose LAST
+            # record had been broken imported one entry short and the
+            # chain_verify that follows an import called it valid.
+            ok = _fs_record_into(buf + at, end - at, &blk, &blk + 88);
+            if (ok == 1) { vec_push(chain_entries(c), _entry_keep(&blk)); }
+            else { sakshi_error("chain_io: import record does not parse", 38); }
         }
-        pos = eol + 1;
     }
-
+    fl_free(buf);
+    if (ok == 0) {
+        _entries_drop(chain_entries(c));
+        fl_free(c);
+        return 0;
+    }
     _ci_last_imported = chain_len(c);
     return c;
 }
 
 fn chain_import_count() { return _ci_last_imported; }
 
-# Apply the export header. Returns 0 on success, non-zero if `line` is not a
-# chain-export header. 2.8.11 — was `return 0` on every path, including the
-# unparseable one, and used bayan's json_parse (which desynchronises on a
-# backslash escape); now uses libro's own strict flat reader.
-fn _chain_import_apply_meta(c, line) {
-    var pairs = _fsj_parse_flat(line);
-    if (pairs == 0) { return 1; }
-    if (vec_len(pairs) == 0) { return 1; }
-
-    # A header must actually BE a header. chain_export stamps the
-    # `_libro_chain` marker; an entry record has no such key. Requiring it is
-    # what stops a headerless JSONL from having its first entry eaten.
-    if (_fsj_lookup(pairs, "_libro_chain") == 0) { return 1; }
-    var prev = _fsj_lookup(pairs, "prev_chain_hash");
-    var cap = _fsj_lookup(pairs, "max_capacity");
-
-    if (prev != 0 && str_len(prev) > 0) {
-        chain_set_prev_hash(c, prev);
-    }
-    if (cap != 0 && str_len(cap) > 0) {
-        chain_set_max_capacity(c, str_to_int(cap));
-    }
-    return 0;
+# Apply the export header in the `n` bytes at `d`: 1, or 0 when that is not a header.
+#
+# A header must actually BE one: chain_export stamps the `_libro_chain` marker, and an
+# entry record has no such key. Requiring it is what stops a headerless JSONL from having
+# its first entry eaten. 2.15.0: nothing after its brace, no other key, and a capacity
+# that is a number of 0 or more (12x3 was read as 123, and -5 as it stood).
+fn _chain_import_header(c, d, n) {
+    var sp[48];
+    var after = _json_members(d, 0, n, "_libro_chain prev_chain_hash max_capacity", 1, &sp);
+    if (after == 0 || _fsj_skip_ws(d, after, n) != n) { return 0; }
+    if (load64(&sp) == 0 || load64(&sp + 16) == 0 || load64(&sp + 32) == 0) { return 0; }
+    var ver, vok = _json_count(d, load64(&sp), load64(&sp + 8));
+    if (vok == 0 || ver != 1) { return 0; }
+    var cap, cok = _json_count(d, load64(&sp + 32), load64(&sp + 40));
+    if (cok == 0) { return 0; }
+    var prev[16];
+    if (_json_text(d, load64(&sp + 16), load64(&sp + 24), &prev) == 0) { return 0; }
+    if (_is_link(&prev) == 0) { return 0; }
+    if (str_len(&prev) > 0) { chain_set_prev_hash(c, str_clone(&prev)); }
+    chain_set_max_capacity(c, cap);
+    return 1;
 }

@@ -44,16 +44,19 @@ fn retention_keep_after(epoch_secs) {
 # Compliance presets
 # ================================================================
 
+# A preset keeps an entry at least the whole term, so each is the longest that many
+# calendar years can be: one leap day in 1, two in 6 and in 7. Through 2.14.0 they were
+# 365 days a year, and archived the oldest entries one or two days early.
 fn retention_pci_dss() {
-    return retention_keep_duration(365 * 86400);
+    return retention_keep_duration(366 * 86400);
 }
 
 fn retention_hipaa() {
-    return retention_keep_duration(6 * 365 * 86400);
+    return retention_keep_duration(2192 * 86400);
 }
 
 fn retention_sox() {
-    return retention_keep_duration(7 * 365 * 86400);
+    return retention_keep_duration(2557 * 86400);
 }
 
 fn retention_gdpr(purpose_duration_secs) {
@@ -65,11 +68,19 @@ fn retention_gdpr(purpose_duration_secs) {
 # ================================================================
 # Entries [0..split) are archived, [split..len) are retained.
 # Returns 0 if nothing should be archived.
+#
+# A negative count or duration archives nothing. It is not a policy, and -1 is a common
+# way to write "no limit"; through 2.14.0 it archived the whole chain.
 
 fn retention_split_index(r, entries) {
     var rtype = load64(r);
     var rval = load64(r + 8);
     var n = vec_len(entries);
+
+    if (rval < 0 && rtype != RETAIN_AFTER) {
+        sakshi_warn("retention: negative policy value, nothing archived", 50);
+        return 0;
+    }
 
     if (rtype == RETAIN_COUNT) {
         if (n <= rval) { return 0; }

@@ -115,7 +115,9 @@ jobs:
           # _cjh_emit_object.
           ALLOW[src/entry.cyr]="e box ktab ord tmp"
           ALLOW[src/error.cyr]="e p"
-          ALLOW[src/export.cyr]="sb"
+          # 2.15.0: `data` is the text _sb_json_escape scans eight aligned bytes at a
+          # time, not a struct.
+          ALLOW[src/export.cyr]="sb data"
           ALLOW[src/file_store.cyr]="e s"
           ALLOW[src/hasher.cyr]="h"
           # main.cyr: test locals. *_layout names are intentional
@@ -131,7 +133,10 @@ jobs:
           # (tsa_layout) / retention (ret_layout) / proof_node (pn_layout) /
           # merkle_proof (mp_layout) / consistency / pv / tpm_anchor
           # (ta_layout).
-          ALLOW[src/main.cyr]="a c e e1 ip probe1 probe2 chain_layout iproof_layout anchor_layout entry_layout sk_layout vk_layout es_layout mt_layout sth_layout fs_layout archive_layout error_layout integrity_layout review_layout receipt_layout memstore_layout stream_layout tsreq_layout tsresp_layout tsa_layout ret_layout pn_layout mp_layout consistency_layout pv_layout ta_layout"
+          # 2.15.0: `p` writes a length into a forged preimage (_t_le64), and
+          # `_patrastore_db` is patra's own handle, whose descriptor and transaction
+          # flag two tests reach into.
+          ALLOW[src/main.cyr]="p _patrastore_db a c e e1 ip probe1 probe2 chain_layout iproof_layout anchor_layout entry_layout sk_layout vk_layout es_layout mt_layout sth_layout fs_layout archive_layout error_layout integrity_layout review_layout receipt_layout memstore_layout stream_layout tsreq_layout tsresp_layout tsa_layout ret_layout pn_layout mp_layout consistency_layout pv_layout ta_layout"
           ALLOW[src/merkle.cyr]="cp mp pn t tree"
           ALLOW[src/patra_store.cyr]="e s"
           ALLOW[src/proof.cyr]="ip p pv s"
@@ -264,9 +269,9 @@ jobs:
           check_offset_bound src/entry.cyr         e      entry           11
           check_offset_bound src/error.cyr         e      error            7
           check_offset_bound src/file_store.cyr    e      entry           11
-          check_offset_bound src/file_store.cyr    s      filestore        3
+          check_offset_bound src/file_store.cyr    s      filestore        4
           check_offset_bound src/patra_store.cyr   e      entry           11
-          check_offset_bound src/patra_store.cyr   s      _patrastore      4
+          check_offset_bound src/patra_store.cyr   s      _patrastore      5
           check_offset_bound src/proof.cyr         s      sth              6
           check_offset_bound src/retention.cyr     r      retention        2
           check_offset_bound src/review.cyr        r      review           9

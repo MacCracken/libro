@@ -26,7 +26,7 @@ cd libro
 # Build (CYRIUS_DCE=1 matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests — expect "1213 passed, 0 failed"
+# Run tests — expect "1736 passed, 0 failed"
 ./build/libro
 ```
 
@@ -218,6 +218,7 @@ var json = proof_to_json(ip);
 # Verify end-to-end.
 var pv = proof_verify_signed(ip, vk);
 assert(pv_is_valid(pv) == 1, "signed proof valid");
+# For a chain that has rotated, name the entry before it: proof_verify_signed_from.
 ```
 
 ### Streaming (Pub/Sub)
@@ -256,16 +257,16 @@ Libro ships three `AuditStore` implementations. Pick by persistence needs:
 
 | Backend      | Persistence | Concurrent access | Query shape       |
 |--------------|-------------|-------------------|-------------------|
-| MemoryStore  | None        | Single process    | Load + in-memory filter |
-| FileStore    | JSONL file  | Advisory flock    | Load + in-memory filter |
-| PatraStore   | SQL (patra) | patra's locking   | Indexed SQL WHERE |
+| MemoryStore  | None        | Single process    | In-memory filter |
+| FileStore    | JSONL file  | Advisory flock    | Reads every record, keeps the matches |
+| PatraStore   | SQL (patra) | patra's locking   | Reads every row, keeps the matches; by source and by position through an index, if you make one |
 
 ```cyrius
 # FileStore — append-only JSON Lines with flock
 var fs = filestore_open(str_from("audit.jsonl"));
-filestore_append(fs, entry);
+if (filestore_append(fs, entry) != 0) { chain_rewind(c, entry); }   # not written
 # Bounded-memory verification. Returns the COUNT verified, or a libro error
-# object on I/O failure, an over-64KB record, or a record that does not parse
+# object on I/O failure, a line of 16 MB, or a record that does not parse
 # (LIBRO_ERR_JSON; error_index names it). 0 is a legitimate success for an
 # empty log, so test with libro_is_error, not `!= 0`.
 var verified = filestore_verify_streamed(fs, 8);
@@ -273,6 +274,8 @@ if (libro_is_error(verified) == 1) { println(error_msg(verified)); }
 
 # PatraStore — patra-backed SQL
 var ps = patrastore_open(str_from("audit.db"));
-patrastore_append(ps, entry);
+if (patrastore_append(ps, entry) != PATRA_OK && patrastore_has(ps, entry) == 0) {
+    chain_rewind(c, entry);                         # not stored; an error alone does not say so
+}
 var rows = patrastore_query(ps, q);                 # reads every row, keeps the matches
 ```

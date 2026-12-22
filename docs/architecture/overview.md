@@ -26,7 +26,7 @@ libro (Cyrius library, single-file compilation)
 ├── timestamping   — RFC 3161 DER encoding/decoding, timestamp attestations bound to
 │                    the token's messageImprint and nonce (2.12.0)
 ├── proof          — IntegrityProof: signed tree heads, inclusion/consistency bundles
-├── kernel_audit   — AGNOS /proc/agnos/audit interface
+├── kernel_audit   — writes events to AGNOS /proc/agnos/audit
 ├── file_store     — Append-only JSON Lines backend with flock, streaming verify
 ├── chain_io       — chain_export / chain_import portable JSONL round-trip
 ├── patra_store    — SQL-backed backend via patra; prepared statements,
@@ -241,16 +241,26 @@ contract:
 - **`patrastore_each(s, visit, ctx)` / `patrastore_verify_streamed(s)`**
   (2.11.4) — read every row as one scratch entry over patra's result
   cells, copying nothing; the load paths copy every field onto the
-  global heap. patra's result set is still held for the walk (no
-  cursor).
+  global heap. patra's result set is held for the walk, one `SELECT`
+  of the whole table, or 256 rows at a time with the order index.
 - **`patrastore_load_page_a` / `patrastore_query_a` /
   `patrastore_by_source_a`** (2.14.0) — the vec and the entries in the
-  caller's allocator, one block an entry (`entry_clone_a`). A page costs
-  as much as every row before it (the table has no ordered column).
+  caller's allocator, one block an entry (`entry_clone_a`). Without the
+  order index a page costs as much as every row before it.
+- **`patrastore_create_order_index(s)`** (2.15.0) — opt-in `seq INT
+  AUTOINCREMENT` column with a named index, for a page, the newest
+  entry (`patrastore_end`) and a walk by number. On a store that holds
+  entries it rewrites the table in one transaction. The numbers are a
+  shortcut and never evidence: no hash covers them.
 
 Hashing an entry keeps no memory, whatever its `details` (2.14.0). An
 object's key table is on the stack up to 16 keys and in freelist blocks
 beyond that, freed before the call returns.
+
+One store may be shared by threads: every `patrastore_*` call holds the
+store's own lock while patra works (2.15.0), and gives it up before any
+caller's code runs. The chain has no lock, and a transaction belongs to the
+handle, not the thread.
 
 `patrastore_append` allocates nothing (2.11.4). Every read parses its
 SQL on the calling thread; the store caches no statement, because a

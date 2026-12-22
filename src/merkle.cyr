@@ -113,11 +113,24 @@ fn _merkle_hash_leaf(entry_h) {
 }
 
 fn _merkle_hash_pair(left, right) {
+    return hasher_finalize_hex(_merkle_pair_hasher(left, right));
+}
+
+fn _merkle_pair_hasher(left, right) {
     var h = hasher_new();
     _merkle_tag(h, 1);
     hasher_update(h, str_data(left), str_len(left));
     hasher_update(h, str_data(right), str_len(right));
-    return hasher_finalize_hex(h);
+    return h;
+}
+
+# The same into `slot`, 88 bytes of the caller's: {hex[72] | Str box[16]}. Returns the
+# box. `left` or `right` may be that box: both are read before it is written. The
+# verifiers use this, so checking a proof keeps nothing (2.15.0).
+fn _merkle_pair_into(left, right, slot) {
+    var digest[32];
+    hasher_finalize_hex_into(_merkle_pair_hasher(left, right), &digest, slot);
+    return _str_box_into(slot + 72, slot, 64);
 }
 
 # ================================================================
@@ -187,8 +200,10 @@ fn merkle_build(entries) {
 # ================================================================
 
 fn merkle_inclusion_proof(tree, index) {
+    if (tree == 0) { return 0; }
     var leaf_count = load64(tree + 8);
-    if (index >= leaf_count) { return 0; }
+    # ⚠ Both ends: below 0 the stdlib vec ends the process.
+    if (index < 0 || index >= leaf_count) { return 0; }
 
     var nodes = load64(tree);
     var path = vec_new();
@@ -232,6 +247,7 @@ fn merkle_inclusion_proof(tree, index) {
 # ================================================================
 
 fn merkle_verify_proof(mp) {
+    var slot[88];
     var current = merkle_proof_leaf(mp);
     var path = merkle_proof_path(mp);
     var n = vec_len(path);
@@ -241,9 +257,9 @@ fn merkle_verify_proof(mp) {
         var nh = proof_node_hash(node);
         var ns = proof_node_side(node);
         if (ns == SIDE_LEFT) {
-            current = _merkle_hash_pair(nh, current);
+            current = _merkle_pair_into(nh, current, &slot);
         } else {
-            current = _merkle_hash_pair(current, nh);
+            current = _merkle_pair_into(current, nh, &slot);
         }
         i += 1;
     }
@@ -268,11 +284,52 @@ fn merkle_verify_proof(mp) {
 # to tie the two together, which is the question an inclusion proof exists to
 # answer. Since 2.8.11 the tree's leaves are 0x00-tagged, so the binding is
 # exactly merkle_leaf_hash(entry_hash(e)).
+#
+# ⚠ It says nothing about WHERE. The index in the proof is not checked here, and cannot
+# be without the tree's size: use merkle_verify_inclusion_at for "entry N is this one".
 fn merkle_verify_inclusion(mp, expected_root, entry_h) {
     if (mp == 0 || entry_h == 0) { return 0; }
     if (merkle_verify_proof_against(mp, expected_root) == 0) { return 0; }
     return constant_time_eq_str(merkle_proof_leaf(mp),
       merkle_leaf_hash(entry_h));
+}
+
+# 1 when `path` has a sibling on the right side at every level where leaf `index` of
+# `tree_size` has one, and nothing else.
+fn _merkle_path_fits(path, tree_size, index) {
+    var n = vec_len(path);
+    var at = 0;
+    var idx = index;
+    var size = tree_size;
+    while (size > 1) {
+        # The last of an odd number of nodes is promoted: no sibling at this level.
+        if ((idx & 1) == 1 || idx + 1 < size) {
+            if (at >= n) { return 0; }
+            var side = SIDE_RIGHT;
+            if ((idx & 1) == 1) { side = SIDE_LEFT; }
+            if (proof_node_side(vec_get(path, at)) != side) { return 0; }
+            at += 1;
+        }
+        idx = idx / 2;
+        size = (size + 1) / 2;
+    }
+    if (at != n) { return 0; }
+    return 1;
+}
+
+# Verify that this entry is number `index` in a tree of `tree_size` entries whose root is
+# `expected_root`. 2.15.0.
+#
+# The index and the size fix which sibling comes from which side at every level, so the
+# path in the proof has to have exactly that shape. ⚠ Without the check a genuine proof
+# of entry 2 passes with any index written into it, and so does the root itself as the
+# "leaf" of an empty path.
+fn merkle_verify_inclusion_at(mp, expected_root, tree_size, index, entry_h) {
+    if (mp == 0 || entry_h == 0) { return 0; }
+    if (merkle_proof_index(mp) != index) { return 0; }
+    if (index < 0 || index >= tree_size) { return 0; }
+    if (_merkle_path_fits(merkle_proof_path(mp), tree_size, index) == 0) { return 0; }
+    return merkle_verify_inclusion(mp, expected_root, entry_h);
 }
 
 fn merkle_verify_proof_against(mp, expected_root) {
@@ -312,7 +369,7 @@ fn _canonical_subtree_hash(nodes_vec, start, count) {
 
 # Canonical root from leaf nodes only (RFC 9162 §2.1.2)
 fn merkle_canonical_root(tree, size) {
-    if (size == 0) { return 0; }
+    if (tree == 0 || size < 1) { return 0; }
     var lc = load64(tree + 8);
     if (size > lc) { return 0; }
     var nodes = load64(tree);
@@ -324,12 +381,10 @@ fn merkle_canonical_root(tree, size) {
 # Consistency proof — RFC 9162 append-only proof
 # ================================================================
 
-var _sp_path = 0;
-var _sp_nodes = 0;
-
 fn merkle_consistency_proof(tree, old_size) {
+    if (tree == 0) { return 0; }
     var leaf_count = load64(tree + 8);
-    if (old_size == 0 || old_size > leaf_count) { return 0; }
+    if (old_size < 1 || old_size > leaf_count) { return 0; }
 
     var nodes = load64(tree);
     var old_root = _canonical_subtree_hash(nodes, 0, old_size);
@@ -339,34 +394,35 @@ fn merkle_consistency_proof(tree, old_size) {
         return consistency_proof_new(old_size, leaf_count, old_root, new_root, vec_new());
     }
 
-    _sp_path = vec_new();
-    _sp_nodes = nodes;
-    _subproof(old_size, 0, leaf_count, 1);
+    var path = vec_new();
+    _subproof(path, nodes, old_size, 0, leaf_count, 1);
 
-    return consistency_proof_new(old_size, leaf_count, old_root, new_root, _sp_path);
+    return consistency_proof_new(old_size, leaf_count, old_root, new_root, path);
 }
 
-# RFC 9162 SUBPROOF recursive algorithm
-fn _subproof(m, start, n, is_complete) {
+# RFC 9162 SUBPROOF recursive algorithm, onto the end of `path`. ⚠ `path` and `nodes`
+# are arguments. They were globals through 2.14.0, and two threads building proofs
+# pushed into each other's.
+fn _subproof(path, nodes, m, start, n, is_complete) {
     if (m == n) {
         if (is_complete == 0) {
-            vec_push(_sp_path, _canonical_subtree_hash(_sp_nodes, start, n));
+            vec_push(path, _canonical_subtree_hash(nodes, start, n));
         }
         return 0;
     }
     if (n == 1) {
         if (is_complete == 0) {
-            vec_push(_sp_path, vec_get(_sp_nodes, start));
+            vec_push(path, vec_get(nodes, start));
         }
         return 0;
     }
     var k = _largest_pow2_lt(n);
     if (m <= k) {
-        _subproof(m, start, k, is_complete);
-        vec_push(_sp_path, _canonical_subtree_hash(_sp_nodes, start + k, n - k));
+        _subproof(path, nodes, m, start, k, is_complete);
+        vec_push(path, _canonical_subtree_hash(nodes, start + k, n - k));
     } else {
-        _subproof(m - k, start + k, n - k, 0);
-        vec_push(_sp_path, _canonical_subtree_hash(_sp_nodes, start, k));
+        _subproof(path, nodes, m - k, start + k, n - k, 0);
+        vec_push(path, _canonical_subtree_hash(nodes, start, k));
     }
     return 0;
 }
@@ -398,6 +454,19 @@ fn merkle_verify_consistency_against(cp, expected_new_root) {
     return constant_time_eq_str(consistency_new_root(cp), expected_new_root);
 }
 
+# Verify that a log which had `old_size` entries under `old_root` is the start of the one
+# with `new_size` under `new_root`. All four are the caller's: the old two from the head
+# it kept, the new two from the head it was just given. 2.15.0.
+#
+# ⚠ This is the question a monitor asks. merkle_verify_consistency_against checks the new
+# root alone, and the sizes and the old root it leaves are the proof's own word.
+fn merkle_verify_consistency_between(cp, old_size, old_root, new_size, new_root) {
+    if (cp == 0 || old_root == 0) { return 0; }
+    if (consistency_old_size(cp) != old_size || consistency_new_size(cp) != new_size) { return 0; }
+    if (constant_time_eq_str(consistency_old_root(cp), old_root) == 0) { return 0; }
+    return merkle_verify_consistency_against(cp, new_root);
+}
+
 fn merkle_verify_consistency(cp) {
     var old_size = load64(cp);
     var new_size = load64(cp + 8);
@@ -405,25 +474,22 @@ fn merkle_verify_consistency(cp) {
     var new_root = load64(cp + 24);
     var path = load64(cp + 32);
 
-    if (old_size == 0 || old_size > new_size) { return 0; }
+    if (old_size < 1 || old_size > new_size) { return 0; }
 
     if (old_size == new_size) {
         if (vec_len(path) != 0) { return 0; }
         return constant_time_eq_str(old_root, new_root);
     }
 
-    # Build working path — prepend old_root if old_size is power of 2
-    var working = vec_new();
-    if (_is_power_of_2(old_size) == 1) {
-        vec_push(working, old_root);
+    # The walk starts from old_root when old_size is a power of 2, else from the
+    # path's first node.
+    var wi = 0;
+    var first = old_root;
+    if (_is_power_of_2(old_size) == 0) {
+        if (vec_len(path) == 0) { return 0; }
+        first = vec_get(path, 0);
+        wi = 1;
     }
-    var pi = 0;
-    while (pi < vec_len(path)) {
-        vec_push(working, vec_get(path, pi));
-        pi += 1;
-    }
-
-    if (vec_len(working) == 0) { return 0; }
 
     var fn_val = old_size - 1;
     var sn_val = new_size - 1;
@@ -434,23 +500,24 @@ fn merkle_verify_consistency(cp) {
         sn_val = sn_val >> 1;
     }
 
-    var fr = vec_get(working, 0);
-    var sr = vec_get(working, 0);
+    var fslot[88];
+    var sslot[88];
+    var fr = first;
+    var sr = first;
 
-    var wi = 1;
-    while (wi < vec_len(working)) {
-        var c = vec_get(working, wi);
+    while (wi < vec_len(path)) {
+        var c = vec_get(path, wi);
         if (sn_val == 0) { return 0; }
 
         if (((fn_val & 1) == 1) || fn_val == sn_val) {
-            fr = _merkle_hash_pair(c, fr);
-            sr = _merkle_hash_pair(c, sr);
+            fr = _merkle_pair_into(c, fr, &fslot);
+            sr = _merkle_pair_into(c, sr, &sslot);
             while (fn_val != 0 && ((fn_val & 1) == 0)) {
                 fn_val = fn_val >> 1;
                 sn_val = sn_val >> 1;
             }
         } else {
-            sr = _merkle_hash_pair(sr, c);
+            sr = _merkle_pair_into(sr, c, &sslot);
         }
 
         fn_val = fn_val >> 1;

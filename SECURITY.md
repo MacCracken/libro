@@ -18,7 +18,7 @@ Condensed from the threat model. Full rationale lives there.
 
 | Area | Risk | Mitigation |
 |------|------|------------|
-| Hash computation | Second-preimage via field boundary shifting | Length-prefixed fields (LE u64) before each variable-length input |
+| Hash computation | Second-preimage via field boundary shifting | Length-prefixed fields (LE u64) before each variable-length input but `details`; what a number there could borrow, `entry_verify` refuses (2.15.0) |
 | Canonical JSON hashing | Value-type coercion / nested-object collapse; malformed or differently-spelled `details` colliding | 2.0 nested scalar-aware byte-walker; malformed input rejected (2.8.11); strings and numbers normalized (2.8.12); ADR 0007 |
 | Hash / signature compare | Timing side-channel | stdlib `lib/ct.cyr`'s branchless `ct_eq_bytes_lens` via `constant_time_eq_str` |
 | CSV export | Field injection | All user-provided fields routed through `csv_escape()` |
@@ -29,7 +29,7 @@ Condensed from the threat model. Full rationale lives there.
 | Key and nonce entropy | A predictable key or nonce from a failed draw | The keygens and `ts_request_generate_nonce` draw with blocking `getrandom` and return 0 when it fails; through 2.11.3 they used a seed of stack leftovers (2.11.4) |
 | DER encoding (RFC 3161) | Malformed input; a response for another hash; a replayed response; a forged token | Bounds-checked TLV parsing with tag checks (2.8.11) and DER-only lengths (2.12.0). The token's `messageImprint` must be the attested hash under the stated algorithm, and `ts_attestation_for_request` requires the request's nonce back (2.12.0). ⚠ None of that detects a forged token: only the opt-in `ts_attestation_verify_tsa` (`-D LIBRO_TSA`, 2.13.0) checks the TSA's signature, its certificate's purpose and the path to a pinned root. It does not check revocation. Requests built through 2.11.4 sent at most one byte of their nonce |
 | FileStore | Concurrent write corruption | Advisory `flock` on append/load |
-| FileStore streaming verify | DoS via malformed input; a broken last record hiding an edit | Bounded 64KB buffer; unterminated-tail hang fixed in 2.0.3 (Finding 4); a record that does not parse is a `LIBRO_ERR_JSON` error, not a skipped line, in `filestore_verify_streamed`, `filestore_load_and_verify` and `chain_import` (2.11.3) |
+| FileStore streaming verify | DoS via malformed input; a broken last record hiding an edit | One buffer, 64 KB and up to 16 MB for a long record, kept by nothing (2.15.0); unterminated-tail hang fixed in 2.0.3 (Finding 4); a record that does not parse is a `LIBRO_ERR_JSON` error, not a skipped line, in `filestore_verify_streamed`, `filestore_load_and_verify` and `chain_import` (2.11.3) |
 | `chain_import` / PatraStore | Parser crash on malformed input | Fuzz-covered (15 targets, including the PatraStore streamed read over random cells, 2.11.4); parse-failure returns gracefully |
 | Streaming pub/sub | Subscriber backlog | In-process vec queue; consumers drain via `stream_recv` |
 | Kernel audit | Privilege escalation | Read-only access to `/proc/agnos/audit`; kernel is trusted |
@@ -87,3 +87,8 @@ matching fuzz target — see `docs/guides/testing.md`.
   Merkle domain-separation gap.
 - `docs/audit/2026-08-22-audit-2.md` — 2.8.11 → 2.8.12 round 2: 33
   defects, most introduced by round 1's own fixes.
+- `docs/audit/2026-12-21-audit.md` — 2.14.0 → 2.15.0 P(-1) audit: 53
+  distinct findings and 16 from the review of their fixes, including a
+  number in `details` that could be changed under the same hash, edits to
+  the stored severity and id that verified, writers that reported success
+  for what was not written, and threads sharing one PatraStore handle.

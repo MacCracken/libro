@@ -10,6 +10,7 @@ enum AnchorVerify {
     ANCHOR_ROOT_MISMATCH = 1;
     ANCHOR_COUNT_MISMATCH = 2;
     ANCHOR_HEAD_MISMATCH = 3;
+    ANCHOR_SELF_HASH_INVALID = 4;
 }
 
 # ================================================================
@@ -29,13 +30,19 @@ fn anchor_id(a) { return a; }
 # Anchor construction
 # ================================================================
 
+# 0 when there is no tree (merkle_build of an empty chain).
+#
+# ⚠ The head is copied. On a streaming chain it lies in storage the chain reuses, and an
+# anchor holding the pointer failed its own integrity check two appends later.
 fn anchor_from_tree(tree, chain_head_hash) {
     sakshi_info("anchor: create", 14);
+    if (tree == 0) { return 0; }
+    if (chain_head_hash == 0) { chain_head_hash = libro_empty_str(); }
     var a = fl_alloc(72);
     uuid_v4(a);
     store64(a + 16, merkle_tree_root(tree));
     store64(a + 24, merkle_tree_leaf_count(tree));
-    store64(a + 32, chain_head_hash);
+    store64(a + 32, str_clone(chain_head_hash));
     store64(a + 40, str_from(HASH_ALGORITHM));
     store64(a + 48, timestamp_rfc3339(get_epoch_secs()));
     store64(a + 56, 0);
@@ -46,7 +53,6 @@ fn anchor_from_tree(tree, chain_head_hash) {
 
 fn anchor_new(tree, chain) {
     var hh = chain_head_hash(chain);
-    if (hh == 0) { hh = str_from(""); }
     return anchor_from_tree(tree, hh);
 }
 
@@ -63,7 +69,9 @@ fn anchor_with_prev(a, prev_anchor) {
 # Order: id(16 raw) → merkle_root → entry_count(8 LE) →
 #         chain_head → hash_algorithm → created_at → prev_anchor_hash
 
-fn anchor_compute_hash(a) {
+fn anchor_compute_hash(a) { return hasher_finalize_hex(_anchor_hasher(a)); }
+
+fn _anchor_hasher(a) {
     var hasher = hasher_new();
 
     # 1. UUID (16 raw bytes)
@@ -100,7 +108,7 @@ fn anchor_compute_hash(a) {
         hash_field(hasher, str_data(pah), str_len(pah));
     }
 
-    return hasher_finalize_hex(hasher);
+    return hasher;
 }
 
 # ================================================================
@@ -109,12 +117,18 @@ fn anchor_compute_hash(a) {
 
 fn anchor_verify_integrity(a) {
     sakshi_debug("anchor: verify integrity", 24);
-    var computed = anchor_compute_hash(a);
+    var digest[32];
+    var hex[72];
+    hasher_finalize_hex_into(_anchor_hasher(a), &digest, &hex);
     var stored = load64(a + 64);
-    return constant_time_eq_str(computed, stored);
+    if (stored == 0) { return 0; }
+    return ct_eq_bytes_lens(&hex, 64, str_data(stored), str_len(stored));
 }
 
+# An ANCHOR_* code, ANCHOR_VALID being 0. ⚠ The anchor's own hash is checked first
+# (2.15.0): an anchor whose created_at had been changed was ANCHOR_VALID.
 fn anchor_verify_against_tree(a, tree) {
+    if (anchor_verify_integrity(a) == 0) { return ANCHOR_SELF_HASH_INVALID; }
     var expected_count = load64(a + 24);
     var actual_count = merkle_tree_leaf_count(tree);
     if (expected_count != actual_count) { return ANCHOR_COUNT_MISMATCH; }
@@ -129,6 +143,7 @@ fn anchor_verify_against_tree(a, tree) {
 }
 
 fn anchor_verify_against(a, tree, chain) {
+    if (anchor_verify_integrity(a) == 0) { return ANCHOR_SELF_HASH_INVALID; }
     var expected_head = load64(a + 32);
     var actual_head = chain_head_hash(chain);
     if (actual_head == 0) { actual_head = str_from(""); }

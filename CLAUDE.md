@@ -12,7 +12,7 @@
 
 - **Type**: Cyrius library (single-file compilation via `include`)
 - **License**: GPL-3.0-only
-- **Version**: 2.14.0 (2026-12-21)
+- **Version**: 2.15.0 (2026-12-21)
 - **Language**: [Cyrius](https://github.com/MacCracken/cyrius) 6.7.24 (pin in `cyrius.cyml` `cyrius = "..."` field)
 - **Genesis repo**: [agnosticos](https://github.com/MacCracken/agnosticos)
 - **Philosophy**: [AGNOS Philosophy & Intention](https://github.com/MacCracken/agnosticos/blob/main/docs/philosophy.md)
@@ -26,11 +26,11 @@ Ten repos pin `[deps.libro]` directly (verified 2026-10-28 against the sibling c
 ## Current State
 
 - **Source**: 21 library modules in `[lib] modules` + 2 opt-in modules (`src/tpm_anchor.cyr` behind `-D LIBRO_TPM`, `src/tsa_verify.cyr` behind `-D LIBRO_TSA`); `cyrius deps` resolves stdlib + sigil + patra (agnosys dropped at the agnosys → agnodrm decomposition — TPM now sourced from sigil ≥ 3.9.0)
-- **Benchmarks**: 41 across three binaries (`libro_core.bcyr` 23 + `libro_io.bcyr` 15 + `libro_proof.bcyr` 3 — split under cc5 5.4.2's then-16384 fixup-table cap, which cyrius 6.2.0 made growable; `libro_proof` gained `proof_to_json_25` in 2.7.2 once cyrius 6.1.23 cleared the long-standing bench-context hijack)
+- **Benchmarks**: 46 across three binaries (`libro_core.bcyr` 23 + `libro_io.bcyr` 20 + `libro_proof.bcyr` 3 — split under cc5 5.4.2's then-16384 fixup-table cap, which cyrius 6.2.0 made growable; `libro_proof` gained `proof_to_json_25` in 2.7.2 once cyrius 6.1.23 cleared the long-standing bench-context hijack)
 - **Fuzz**: 1 harness (`fuzz/fuzz_libro.fcyr`, 15 targets)
-- **Tests**: 1213 default / 1225 with `-D LIBRO_TPM` / 1263 with `-D LIBRO_TSA` / 1275 with both (all pass)
-- **Binary**: 597,872 B default (2.14.0, measured; 751,432 B with `tsa`; 584,264 B at 2.13.0; 542,480 B at 2.11.4, 994,328 B at 2.11.3). Capacity headroom: `fn_table 3797 / 131072`, `identifiers 97637 / 8388608`, `var_table 1541 / 1048576` (`CYRIUS_STATS=1`). **libro's library modules call no bayan function** (the canonical-JSON hasher has its own decoder, `json_str_decode` in `src/entry.cyr`); only `fuzz/fuzz_libro.fcyr` calls `json_parse`. The 452 KB drop at 2.11.4 is the toolchain: cyrius 6.7.21 (DC-7) drops globals and literals only dead code names, so the ~307 KB of `lib/unicode/` tables that bayan's `# Requires` pulled in are gone (`string_data` 400,629 → 41,799), and sigil 3.14.0 stopped `sigil-mldsa` requiring bayan at all. 2.11.3's source on the new pins builds to 516,008 B. See quirk #9 for the auto-include mechanism (always isolate binary-size probes OUTSIDE the project dir).
-- **Distribution artifact**: committed `dist/libro.cyr` + `dist/libro.deps` sidecar — produced by `cyrius distlib`, ~8.7k lines. Since cyrius 6.6.18 the bundle opens with a compile-verified `# Requires` block and the sidecar lists only the stdlib leaves the bundle needs beyond what sigil's and patra's own `# Requires` blocks bring (`hashmap` alone since 2.10.7). CI diffs both files. See `DEPS-PATTERN.md` for the contract.
+- **Tests**: 1736 default / 1748 with `-D LIBRO_TPM` / 1786 with `-D LIBRO_TSA` / 1798 with both (all pass)
+- **Binary**: 691,624 B default (2.15.0, measured; 845,184 B with `tsa`; 597,872 B at 2.14.0; 584,264 B at 2.13.0; 542,480 B at 2.11.4, 994,328 B at 2.11.3). Capacity headroom: `fn_table 3982 / 131072`, `identifiers 101206 / 8388608`, `var_table 1548 / 1048576` (`CYRIUS_STATS=1`). **libro's library modules call no bayan function** (the canonical-JSON hasher has its own decoder, `json_str_decode` in `src/entry.cyr`); only `fuzz/fuzz_libro.fcyr` calls `json_parse`. The 452 KB drop at 2.11.4 is the toolchain: cyrius 6.7.21 (DC-7) drops globals and literals only dead code names, so the ~307 KB of `lib/unicode/` tables that bayan's `# Requires` pulled in are gone (`string_data` 400,629 → 41,799), and sigil 3.14.0 stopped `sigil-mldsa` requiring bayan at all. 2.11.3's source on the new pins builds to 516,008 B. See quirk #9 for the auto-include mechanism (always isolate binary-size probes OUTSIDE the project dir).
+- **Distribution artifact**: committed `dist/libro.cyr` + `dist/libro.deps` sidecar — produced by `cyrius distlib`, ~9.3k lines. Since cyrius 6.6.18 the bundle opens with a compile-verified `# Requires` block and the sidecar lists only the stdlib leaves the bundle needs beyond what sigil's and patra's own `# Requires` blocks bring (`hashmap` alone since 2.10.7). CI diffs both files. See `DEPS-PATTERN.md` for the contract.
 
 ## Dependencies
 
@@ -46,7 +46,7 @@ No external deps beyond the Cyrius toolchain.
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests — expect "1213 passed, 0 failed"
+# Run tests — expect "1736 passed, 0 failed"
 ./build/libro
 
 # Benchmarks (three binaries — cc5 fixup table limit forced the core/io split
@@ -56,7 +56,7 @@ CYRIUS_DCE=1 cyrius build benches/libro_core.bcyr  build/libro_bench_core  && ./
 CYRIUS_DCE=1 cyrius build benches/libro_io.bcyr    build/libro_bench_io    && ./build/libro_bench_io
 CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./build/libro_bench_proof
 
-# TPM opt-in build — expect "1225 passed, 0 failed".
+# TPM opt-in build — expect "1748 passed, 0 failed".
 # Needs the `tpm` feature on BOTH commands: `cyrius deps` to resolve the
 # optional [deps.sigil_tpm] fold, and `cyrius build` to compile it in.
 # Omit it from `deps` and the build fails with `undefined variable 'TPM_SHA256'`.
@@ -78,7 +78,7 @@ cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && ./build/libro_tpm
 rm -rf lib && cyrius lib sync --full && cyrius deps   # restores the thin, tpm-free default
 
-# TSA opt-in build — expect "1263 passed, 0 failed" (1275 with tpm too:
+# TSA opt-in build — expect "1786 passed, 0 failed" (1798 with tpm too:
 # --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM). Same re-sync afterwards.
 cyrius deps --features tsa
 CYRIUS_DCE=1 cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa && ./build/libro_tsa
@@ -132,6 +132,10 @@ from findings → post-review benchmarks → docs audit → repeat if heavy.
 - **Sakshi tracing.** All key operations instrumented via sakshi (stderr profile).
 - **`fl_alloc` for structs with individual lifetimes; `alloc` for long-lived collections.**
 - **`alloc_used()` counts the bump heap only.** `fl_alloc` blocks live in the freelist's own mappings, invisible to it: every hash kept two of them (hasher + SHA-256 context) through 2.11.3 while a test asserted "a streaming append allocates NOTHING" from `alloc_used()`. To count freelist blocks, turn on poison mode (`fl_poison_enable()`), which lists every block handed out, and read `fl_live_count()` before and after (`_t_fl_live_begin` / `_t_fl_live_end` in `src/main.cyr`). Measure both before claiming a path keeps nothing. Since 2.14.0 hashing keeps nothing for any `details`: keep it that way (`test_canonical_hash_keeps_nothing`).
+- **A PatraStore handle carries a lock (2.15.0).** Every public `patrastore_*` takes it; every `_ps_*` in `src/patra_store.cyr` expects it held unless its comment says otherwise; it is not held while a caller's visitor runs. patra's own lock does not cover a read on a handle another thread writes, nor anything inside a transaction, so a new function that calls patra without `_ps_lock` loses entries under threads and passes every single-threaded test.
+- **An error from a writer does not say "not stored".** `patrastore_append` answers `PATRA_ERR_IO` when the row is written and the sync fails. Recovery asks `patrastore_has` before `chain_rewind`.
+- **When a reader gets stricter, run its writer's extreme values through it.** 2.15.0's `chain_import` refused what `chain_export` still wrote (a capacity of 10^18, a negative one, a word as `prev_hash`), found only in review.
+- **`details` is the one preimage field with no length in front.** `_entry_sound` (`src/entry.cyr`) is what keeps a number there from borrowing a digit from `agent_id`: algorithm `sha256`, `prev_hash` empty or a hash. Do not loosen either; `docs/audit/2026-12-21-audit.md`, finding 1, has the proof.
 - **`str_from` / `str_new` wrap pointers, they don't copy.** If the cstr comes from an ephemeral buffer (patra result set, file-read buffer), copy before wrapping. See `_ps_copy_cstr` in `src/patra_store.cyr` and Finding 1 of `docs/audit/2026-04-19-audit.md`.
 - **`match` is a reserved keyword** — don't use as a variable name.
 - **Globals for workaround state.** cc3 clobbered locals across calls; cc5 is better but not perfect. When in doubt, global.
@@ -139,7 +143,7 @@ from findings → post-review benchmarks → docs audit → repeat if heavy.
 ## Project Structure
 
 ```
-src/main.cyr            Entry point — 258 test functions (1213 assertions; 1225 TPM, 1263 TSA) +
+src/main.cyr            Entry point — 324 test functions (1736 assertions; 1748 TPM, 1786 TSA) +
                         21 module includes (+ tpm_anchor / tsa_verify behind their defines)
 src/*.cyr               Library modules (21 files: error, hasher, entry, verify,
                         query, retention, chain, store, export, review, merkle,
@@ -147,7 +151,7 @@ src/*.cyr               Library modules (21 files: error, hasher, entry, verify,
                         file_store, chain_io, patra_store, streaming, proof_json)
                         + src/tpm_anchor.cyr, src/tsa_verify.cyr (opt-in)
 benches/libro_core.bcyr 23 core benchmarks (crypto/chain/merkle/sign/batch/streaming append/timestamp)
-benches/libro_io.bcyr   15 i/o benchmarks (export/review/anchor/stream/filestore/patrastore)
+benches/libro_io.bcyr   20 i/o benchmarks (export/review/anchor/stream/filestore/patrastore/order index)
 benches/libro_proof.bcyr 3 proof-path benchmarks (build unsigned/signed + to_json)
 dist/libro.cyr          Consumer distribution artifact (cyrius distlib)
 fuzz/fuzz_libro.fcyr    Fuzz harnesses (no-crash assertions)

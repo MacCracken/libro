@@ -3,7 +3,7 @@
 ## Running the Full Suite
 
 ```bash
-# Build and run all tests (1213 assertions expected, 0 failures)
+# Build and run all tests (1736 assertions expected, 0 failures)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro && ./build/libro
 
 # Fuzz harness (15 targets, no-crash asserts, ~10 s)
@@ -17,13 +17,13 @@ CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
 # A benign `duplicate fn '_sigil_random_fill'` warning is expected here.
 cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && \
-    ./build/libro_tpm   # 1225 assertions: 1213 default + 12 TPM-gated
+    ./build/libro_tpm   # 1748 assertions: 1736 default + 12 TPM-gated
 
 # Optional: opt-in TSA signature build (sigil's CMS, X.509 and RSA modules).
 cyrius deps --features tsa
 CYRIUS_DCE=1 cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa && \
-    ./build/libro_tsa   # 1263 assertions: 1213 default + 50 TSA-gated
-# Both at once: --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM, 1275 assertions.
+    ./build/libro_tsa   # 1786 assertions: 1736 default + 50 TSA-gated
+# Both at once: --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM, 1798 assertions.
 
 # Restore the thin, tpm-free default afterwards — a bare `cyrius deps` does
 # NOT undo the above (it leaves their files in lib/ and extra lock entries).
@@ -94,15 +94,18 @@ The group list, in declaration order:
   throwaway CA, and the forgeries (`tests/tsa_tokens.cyr`)
 - Gap coverage (retention / query / CSV / compliance presets / merkle
   16-leaf / stream recv-drain / filestore multi-append)
+- P(-1) audit 2026-12-21 (2.15.0) — a test for each finding of
+  `docs/audit/2026-12-21-audit.md`, the order index, and threads that share
+  one PatraStore handle or read two logs at once
 
-**Total: 1213 assertions default / 1225 with `-D LIBRO_TPM` / 1263 with
-`-D LIBRO_TSA` / 1275 with both** across
+**Total: 1736 assertions default / 1748 with `-D LIBRO_TPM` / 1786 with
+`-D LIBRO_TSA` / 1798 with both** across
 these groups. Count moves with every sprint; the source of truth is
 the output of `./build/libro`, not this document.
 
 ## Benchmarks
 
-Three bench binaries ship 41 benchmarks total. The original core/io
+Three bench binaries ship 46 benchmarks total. The original core/io
 split landed in 1.2.0 because cc5 5.4.2's 16384 fixup-table cap
 couldn't hold a single combined binary after the 2.0 canonical-JSON
 walker landed. cyrius 6.2.0 made that table grow on demand; the split
@@ -112,7 +115,7 @@ hybrid signing + PatraStore perf knobs; 2.7.2 added `proof_to_json_25`
 once cyrius 6.1.23 cleared the long-standing bench-context hijack.
 2.11.4 added the streaming-append pair and the PatraStore verify pair;
 2.12.0 added `ts_verify_hash`; 2.14.0 the two canonical-JSON rows and the
-PatraStore page read.
+PatraStore page read; 2.15.0 the five order-index rows.
 
 ### libro_core (23 benchmarks)
 
@@ -188,7 +191,7 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 `file_store` include closure) and runs clean (`proof_to_json_25:
 ~218 µs avg`).
 
-### libro_io (15 benchmarks)
+### libro_io (20 benchmarks)
 
 | Benchmark | Iterations | Target |
 |-----------|------------|--------|
@@ -198,7 +201,7 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 | `anchor_create` | 100 | WitnessAnchor construction |
 | `anchor_verify` | 100 | anchor integrity verification |
 | `stream_publish` | 1000 | pub/sub publish |
-| `streamed_verify_100` | 10 | `filestore_verify_streamed` over 100 entries |
+| `streamed_verify_100` | 10 | `memstore_verify_streamed` over 100 entries |
 | `filestore_load_10` | 100 | FileStore load+parse of 10 entries |
 | `patra_append_50_full` | 5 | PatraStore append with SYNC_FULL (per-call fdatasync) |
 | `patra_append_50_batch` | 5 | PatraStore append with SYNC_BATCH (group commit; real-disk ~64× faster than FULL per patra 1.8.0) |
@@ -207,6 +210,16 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 | `patra_load_page_10_of_50` | 50 | the newest 10 of 50 entries into an arena (2.14.0) |
 | `patra_load_verify_50` | 50 | `patrastore_load_and_verify`: copy every row, then verify |
 | `patra_verify_streamed_50` | 50 | `patrastore_verify_streamed`: one scratch entry at a time (2.11.4) |
+| `patra_append_50_batch_order` | 5 | `patra_append_50_batch` on a store with the order index (2.15.0) |
+| `patra_newest_10_of_2000` | 20 | the newest page of 2,000 entries, without the order index (2.15.0) |
+| `patra_newest_10_of_2000_order` | 20 | the same page with it (2.15.0) |
+| `patra_verify_streamed_2000` | 10 | `patrastore_verify_streamed` over 2,000, one read (2.15.0) |
+| `patra_verify_streamed_2000_order` | 10 | the same, 256 rows at a time (2.15.0) |
+
+**Compare two versions by alternating them.** On a machine that is doing something else,
+or at another clock, every row moves together: at 2.15.0 a run read 1.9 times a baseline
+stored an hour before, `sha256_64b` included, which had not changed. Build both, run them
+in turn on one core (`taskset -c N`), and compare the smallest of several.
 
 ### Bench history
 
@@ -233,11 +246,11 @@ no-crash on random input; a target that returns normally is a pass.
 | `fuzz_json_parse` | random bytes | `json_parse` (parser boundary) |
 | `fuzz_topic_match` | random topic patterns | `stream_subscribe` / `stream_publish` |
 | `fuzz_chain_import` | random JSONL bytes via tempfile | `chain_import` parser |
-| `fuzz_filestore_verify_streamed` | random JSONL bytes via tempfile | 64KB-streaming verify |
+| `fuzz_filestore_verify_streamed` | random JSONL bytes via tempfile | `filestore_verify_streamed` |
 | `fuzz_canonical_json_hash` | random `details` payloads | 2.0 nested byte-walker in `entry_compute_hash` |
 | `fuzz_canonical_json_valid` | generated JSON: nested, duplicate keys, escapes, numbers | the same hasher past its raw fallback (2.14.0); one digest from the stack and the freelist, and no block kept |
 | `fuzz_proof_from_json` | random bytes | 2.0.6 proof-JSON byte-walker in `proof_from_json` |
-| `fuzz_patrastore_streamed` | stores of 1–8 rows of random bound cells | `patrastore_verify_streamed` + `patrastore_each` (2.11.4) + `patrastore_load_page_a` (2.14.0); junk must never verify |
+| `fuzz_patrastore_streamed` | stores of 1–8 rows of random bound cells | `patrastore_verify_streamed` + `patrastore_each` (2.11.4) + `patrastore_load_page_a` (2.14.0); junk must never verify. A quarter of the stores get the order index, and half of those an edited number (2.15.0): a walk returns every row or an error |
 | `fuzz_ts_response` | an OpenSSL response with 1–8 bytes changed, sometimes cut short | `ts_response_from_der` + `ts_token_info_parse` + `ts_attestation_new` (2.12.0); must never attest another hash |
 
 Three fuzz targets were added in 2.0.3, one more in 2.0.6. `fuzz_filestore_verify_streamed`
@@ -330,8 +343,8 @@ They exist to prevent regression of classes already caught in audits:
 | Manifest completeness | 2.0.1 (refined 2.5.0) | `[lib] modules` drifting from `src/main.cyr` includes; 2.5.0 skip `#ifdef`-gated includes for opt-in modules |
 | Specific-struct raw-offset guard | 2.0.1 + 2.0.2 | `load64(c+N)`, `load64(ip+N)`, etc. outside defining file |
 | Per-file allowlist | 2.0.4 (extended 2.5.0) | new raw-offset param names appearing in unregistered files; 2.5.0 registers `ta` for `src/tpm_anchor.cyr` |
-| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (1213 → 1225 assertions) |
-| TSA-opt-in build check | 2.13.0 | `-D LIBRO_TSA` build + tests pass, alone (1263) and with TPM (1275) |
+| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (1736 → 1748 assertions) |
+| TSA-opt-in build check | 2.13.0 | `-D LIBRO_TSA` build + tests pass, alone (1786) and with TPM (1798) |
 | No raw syscalls | 2.10.3 | any `syscall(` outside a comment in `src/`, `benches/`, `fuzz/`, `tests/` — call the stdlib wrapper (`sys_*`, `xlseek`, `random_bytes`, `eprint`, `clock_epoch_secs`) |
 | Dist freshness | 1.1.1 (sidecar 2.10.7) | `dist/libro.cyr` or its `dist/libro.deps` sidecar missing or stale vs `src/`; `cyrius distlib` must also exit 0 |
 | Uninitialized-patra repro | 2.10.8 | `tests/patra_uninit.cyr` — a process that never calls `patra_init()`; `patrastore_open` must return 0, not SIGSEGV (the suite's own `main` runs `patra_init` first, so it cannot cover this) |

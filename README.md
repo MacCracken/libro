@@ -37,14 +37,14 @@ Consumers:
 - **Storage backends**
   - `MemoryStore` — in-memory with streaming verification
   - `FileStore` — append-only JSON Lines with flock locking
-  - `PatraStore` — SQL-backed via patra, indexed queries, a one-entry-at-a-time verify that keeps nothing, pages and queries into a caller's allocator
+  - `PatraStore` — SQL-backed via patra, indexed queries, a one-entry-at-a-time verify that keeps nothing, pages and queries into a caller's allocator, an opt-in order index that finds the newest page by number
 - **Chain rotation** — archive old entries, link new chain to previous head
 - **Auto-rotation** — capacity-based rotation with overflow archive tracking
 - **Batch append** — `chain_append_batch` for N entries in one rotation check
 - **Streaming chains** — keep only the head; append on the global heap, into a reused scratch (`chain_append_nokeep`), or into a caller's allocator (`chain_append_a`), and undo a refused write with `chain_rewind`
 - **Composable queries** — filter by source, severity, agent, action, time range (ANDed)
 - **Export** — JSON Lines and CSV to any file descriptor
-- **Chain import/export** — portable JSONL snapshot round-trip (`chain_export` / `chain_import`)
+- **Chain import/export** — portable JSONL snapshot round-trip (`chain_export` / `chain_import`), replaced whole or not at all
 - **Streamed verification** — `filestore_verify_streamed` bounded-memory over large files; `patrastore_verify_streamed` / `patrastore_each` read a PatraStore one entry at a time
 - **Retention policies** — keep N, keep by duration, keep after timestamp; PCI DSS / HIPAA / SOX / GDPR presets
 - **Merkle tree** — O(log N) inclusion proofs, RFC 9162 consistency proofs, canonical roots
@@ -53,13 +53,13 @@ Consumers:
 - **Witness anchoring** — self-hashing anchors with meta-chain support
 - **RFC 3161 timestamping** — hand-rolled DER encode/decode; a response is refused unless its token names the attested hash and echoes the request's nonce. The TSA's signature and certificate chain are checked by the opt-in `ts_attestation_verify_tsa` (`-D LIBRO_TSA`)
 - **Streaming** — MQTT-style pub/sub with wildcard topic matching (`*`, `#`)
-- **Kernel audit** — AGNOS `/proc/agnos/audit` integration
+- **Kernel audit** — writes events to AGNOS `/proc/agnos/audit`
 - **Structured tracing** — sakshi instrumentation on all key operations
 
 ## Coverage
 
 - **373 inline tests** across unit / integration / layout-invariant / gap coverage
-- **41 benchmarks** across three bench binaries (`libro_core` 23 + `libro_io` 15 + `libro_proof` 3)
+- **46 benchmarks** across three bench binaries (`libro_core` 23 + `libro_io` 20 + `libro_proof` 3)
 - **15 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, canonical_json_valid, proof_from_json, patrastore_streamed, ts_response)
 - **CI history** — each run emits bench rows to `bench-history.csv` tagged with commit SHA, retained as a workflow artifact
 
@@ -72,7 +72,7 @@ cyriusup install "$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/.*"([
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests (1213 assertions default / 1225 with -D LIBRO_TPM / 1263 with -D LIBRO_TSA, 0 failures expected)
+# Run tests (1736 assertions default / 1748 with -D LIBRO_TPM / 1786 with -D LIBRO_TSA, 0 failures expected)
 ./build/libro
 
 # Run benchmarks
@@ -136,7 +136,7 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 | `anchoring`      | `WitnessAnchor` — self-hashing snapshots, anchor meta-chain |
 | `timestamping`   | RFC 3161 DER encode/decode, timestamp requests / responses / attestations, TSTInfo parsing and binding |
 | `proof`          | `IntegrityProof` — signed tree heads, inclusion/consistency proofs, anchor bundles |
-| `kernel_audit`   | AGNOS `/proc/agnos/audit` read interface |
+| `kernel_audit`   | Writes events to AGNOS `/proc/agnos/audit` |
 | `file_store`     | Append-only JSON Lines backend with flock, streaming verify |
 | `chain_io`       | Portable chain snapshot — `chain_export` / `chain_import` JSONL round-trip |
 | `patra_store`    | SQL-backed backend via patra with indexed queries |
@@ -146,10 +146,10 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 ## Project structure
 
 ```
-src/main.cyr             Entry point + 1213/1225/1263 inline tests (default / LIBRO_TPM / LIBRO_TSA)
+src/main.cyr             Entry point + 1736/1748/1786 inline tests (default / LIBRO_TPM / LIBRO_TSA)
 src/*.cyr                21 library modules + src/tpm_anchor.cyr and src/tsa_verify.cyr (opt-in)
 benches/libro_core.bcyr  23 core benchmarks (sha256/chain/merkle/sign/PQ/hybrid)
-benches/libro_io.bcyr    15 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
+benches/libro_io.bcyr    20 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
 benches/libro_proof.bcyr  3 proof-path benchmarks (unsigned + signed + to_json)
 benches/bench_history.cyr Opt-in CSV history emitter (LIBRO_BENCH_HISTORY env var)
 fuzz/fuzz_libro.fcyr    1 harness, 15 fuzz targets
@@ -185,6 +185,8 @@ docs/                   Architecture, guides, threat model, compliance, ADRs, au
 **Security audits**
 - [2026-04-19 — Pre-1.1.0 audit](docs/audit/2026-04-19-audit.md)
 - [2026-04-19 — 2.0 hardening audit + post-release addenda](docs/audit/2026-04-19-audit-2.0.md)
+- [2026-08-22 — 2.8.10 → 2.8.11](docs/audit/2026-08-22-audit.md) and [round 2, 2.8.11 → 2.8.12](docs/audit/2026-08-22-audit-2.md)
+- [2026-12-21 — P(-1), 2.14.0 → 2.15.0](docs/audit/2026-12-21-audit.md)
 
 **Policies**
 - [Security Policy](SECURITY.md)

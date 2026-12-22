@@ -11,6 +11,7 @@ enum LibroErr {
     LIBRO_ERR_TIMESTAMP = 6;
     LIBRO_ERR_ANCHORING = 7;
     LIBRO_ERR_DER = 8;
+    LIBRO_ERR_FIELD_INVALID = 9;
 }
 
 # Discriminator magic, 2.8.11. "LBROERR!" little-endian.
@@ -38,48 +39,43 @@ var LIBRO_ERR_MAGIC = 0x214C42524F455252;
 #derive(accessors)
 struct error { magic; code; msg; field_name; index; expected; actual; }
 
-# Is `p` one of libro's error objects?
+# The lowest and the highest address an error object has had, 0 until there is one.
+var _libro_err_lo = 0;
+var _libro_err_hi = 0;
+
+# Is `p` one of libro's error objects? Safe on anything a libro function returns: a
+# pointer, a count, an index or a negative number.
 #
-# Safe on any pointer to at least 8 readable bytes, which every libro struct
-# and every stdlib vec satisfies. A false positive needs a non-error object
-# whose first 8 bytes happen to equal the magic — for an entry that is the
-# first half of a random UUID, i.e. 2^-64.
+# ⚠ It must not guess from the value whether `p` is a pointer. The verifiers that
+# return a count (filestore_, memstore_ and patrastore_verify_streamed,
+# patrastore_each) are checked with this, and through 2.14.0 it read any aligned number
+# from 65,536 up as an address: a clean verify of 65,536 entries crashed, and so did one
+# log length in eight after that. It now reads only between the lowest and the highest
+# address an error object has had. An object there whose first 8 bytes are the magic by
+# chance is a 2^-64 event: an entry's are half of a random UUID.
 fn libro_is_error(p) {
-    if (p == 0) { return 0; }
-    # ⚠ 2.8.12 — REJECT non-pointers BEFORE dereferencing.
-    #
-    # 2.8.11 introduced this predicate and then documented it as the way to
-    # check APIs that return "a count on success, an error pointer on
-    # failure" — filestore_verify_streamed and memstore_verify_streamed both
-    # do. So the documented usage,
-    #     if (libro_is_error(filestore_verify_streamed(s, 10)) == 1) …
-    # passed a SMALL INTEGER (the count of entries verified) to load64 and
-    # segfaulted on a successful verify of a few entries. The predicate whose
-    # job is to make a dangerous API safe was itself the crash.
-    #
-    # Measured on this platform: every libro struct comes from fl_alloc/alloc
-    # in a mapped arena at ~1.4e14 and is 8-byte aligned. A count, an index,
-    # a severity or an errno-style negative can be neither.
-    if (p < 65536) { return 0; }
+    var lo = atomic_load(&_libro_err_lo);
+    if (lo == 0) { return 0; }
+    if (p < lo || p > atomic_load(&_libro_err_hi)) { return 0; }
     if ((p & 7) != 0) { return 0; }
     if (load64(p) == LIBRO_ERR_MAGIC) { return 1; }
     return 0;
 }
 
-# Inverse helper reading the way call sites want to: "did this succeed?"
 # "Did this succeed?" — the inverse, for pointer-returning APIs.
 #
-# ⚠ For count-returning APIs (filestore_verify_streamed,
-# memstore_verify_streamed) use `libro_is_error(r) == 0` instead: a legitimate
-# count of 0 is a SUCCESS, and libro_is_ok(0) is false by design because a null
-# pointer is not a valid result for the APIs this is meant for.
+# ⚠ For the count-returning ones use `libro_is_error(r) == 0`: a count of 0 is a
+# success, and libro_is_ok(0) is false, because a null pointer is not a result.
 fn libro_is_ok(p) {
     if (p == 0) { return 0; }
     if (libro_is_error(p) == 1) { return 0; }
     return 1;
 }
 
-fn error_new(code, msg) {
+# Every error object starts here: stamped, the rest zeroed, and its address inside the
+# range above. The range is widened by compare-and-swap: an update lost between two
+# threads would make a real error read as a success.
+fn _error_alloc(code, msg) {
     var e = fl_alloc(56);
     store64(e, LIBRO_ERR_MAGIC);
     store64(e + 8, code);
@@ -88,15 +84,17 @@ fn error_new(code, msg) {
     store64(e + 32, 0);
     store64(e + 40, 0);
     store64(e + 48, 0);
+    var hi = atomic_load(&_libro_err_hi);
+    while (e > hi && atomic_cas(&_libro_err_hi, hi, e) == 0) { hi = atomic_load(&_libro_err_hi); }
+    var lo = atomic_load(&_libro_err_lo);
+    while ((lo == 0 || e < lo) && atomic_cas(&_libro_err_lo, lo, e) == 0) { lo = atomic_load(&_libro_err_lo); }
     return e;
 }
 
+fn error_new(code, msg) { return _error_alloc(code, msg); }
+
 fn error_integrity(index, expected, actual) {
-    var e = fl_alloc(56);
-    store64(e, LIBRO_ERR_MAGIC);
-    store64(e + 8, LIBRO_ERR_INTEGRITY);
-    store64(e + 16, "integrity violation");
-    store64(e + 24, 0);
+    var e = _error_alloc(LIBRO_ERR_INTEGRITY, "integrity violation");
     store64(e + 32, index);
     store64(e + 40, expected);
     store64(e + 48, actual);
@@ -104,13 +102,16 @@ fn error_integrity(index, expected, actual) {
 }
 
 fn error_field(field, len, max_val) {
-    var e = fl_alloc(56);
-    store64(e, LIBRO_ERR_MAGIC);
-    store64(e + 8, LIBRO_ERR_FIELD_TOO_LONG);
-    store64(e + 16, "field too long");
+    var e = _error_alloc(LIBRO_ERR_FIELD_TOO_LONG, "field too long");
     store64(e + 24, field);
     store64(e + 32, len);
     store64(e + 40, max_val);
-    store64(e + 48, 0);
+    return e;
+}
+
+# A field whose value, not its length, is the problem. `why` is the message.
+fn error_field_invalid(field, why) {
+    var e = _error_alloc(LIBRO_ERR_FIELD_INVALID, why);
+    store64(e + 24, field);
     return e;
 }

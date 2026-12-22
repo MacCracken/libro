@@ -58,30 +58,95 @@ fn _sig_sig_hex_len(alg) {
     return _sig_sig_bytes(alg) * 2;
 }
 
-# Decode a hex signature of exactly `want_hex_chars`, or 0 if it is absent,
-# the wrong length, or NOT VALID HEX.
+# Decode a hex signature of exactly `_sig_sig_hex_len(alg)` characters into `out`, at
+# least MLDSA65_SIG_BYTES. 1, or 0 if it is absent, another length, or NOT VALID HEX.
 #
-# ⚠ 2.8.12 — the hex-ness check is the part 2.8.11 missed. Its guard tested
-# only the LENGTH, and sigil's hex_decode returns **0** for a non-hex
-# character rather than a short buffer. So a signature of the correct length
-# made entirely of 'z' passed the guard, decoded to 0, and was handed to
-# ed25519_verify / mldsa65_verify as a null pointer — a read of address 0 and
-# a hard crash in the verifier, reachable from proof_verify_signed with an
-# attacker-supplied proof. Length-checking a field and then not checking
-# whether it parsed is a guard that looks complete and is not.
-fn _sig_decode_checked(sig_hex, want_hex_chars) {
-    if (sig_hex == 0) { return 0; }
-    if (want_hex_chars == 0) { return 0; }
-    if (str_len(sig_hex) != want_hex_chars) {
+# ⚠ The hex-ness check is the part 2.8.11 missed. Its guard tested only the LENGTH, so a
+# signature of the right length made entirely of 'z' decoded to a null pointer that went
+# straight to sigil: a crash in the verifier, reachable with an attacker-supplied proof.
+#
+# 2.15.0: into the caller's buffer. The decoded bytes came from the global heap, which
+# never frees, so each ML-DSA verify kept 3.3 KB.
+fn _sig_decode_into(sig_hex, alg, out) {
+    var want = _sig_sig_hex_len(alg);
+    if (sig_hex == 0 || want == 0) { return 0; }
+    if (str_len(sig_hex) != want) {
         sakshi_warn("signing: signature length mismatch", 34);
         return 0;
     }
-    var b = hex_decode_str(sig_hex);
-    if (b == 0) {
+    if (hex_decode_into(str_data(sig_hex), want, out) == 0) {
         sakshi_warn("signing: signature is not valid hex", 35);
         return 0;
     }
-    return b;
+    return 1;
+}
+
+# Sign the text of `msg` with raw secret key `key` of a single algorithm. The hex
+# signature, or 0 when sigil does not sign.
+#
+# ⚠ sigil answers with a status and zeroes its output on failure. Through 2.14.0 libro
+# ignored it, so a failed signature was 64 zero bytes in a normal-looking object.
+fn _sign_hex(alg, key, msg) {
+    var n = _sig_sig_bytes(alg);
+    if (n == 0 || key == 0) {
+        sakshi_warn("signing: unknown algorithm", 26);
+        return 0;
+    }
+    var buf[3312];
+    var r = 1;
+    if (alg == SIG_ALG_ED25519) { r = ed25519_sign(key, str_data(msg), str_len(msg), &buf); }
+    # mldsa65_sign argument order: (sig_out, msg, msglen, sk).
+    if (alg == SIG_ALG_ML_DSA_65) { r = mldsa65_sign(&buf, str_data(msg), str_len(msg), key); }
+    if (r != 0) {
+        sakshi_error("signing: sigil refused to sign", 30);
+        return 0;
+    }
+    return hex_encode_str(&buf, n);
+}
+
+# 1 when `sk` can sign. ⚠ A zeroized key still has its struct, and signed with zeros.
+fn _signing_key_ready(sk) {
+    if (sk == 0) { return 0; }
+    if (signing_key_zeroized(sk) == 1) {
+        sakshi_error("signing: the key was zeroized", 29);
+        return 0;
+    }
+    return 1;
+}
+
+# 1 when `sig_hex`, and for HYBRID `sig_hex_2` too, is `vk`'s signature over the text of
+# `msg`. Dispatches on the VERIFYING key's algorithm: that is the trust anchor.
+fn _verify_hex(vk, msg, sig_hex, sig_hex_2) {
+    var alg = verifying_key_algorithm(vk);
+    var key = load64(vk);
+    if (key == 0) { return 0; }
+    var buf[3312];
+    if (alg == SIG_ALG_ED25519) {
+        if (_sig_decode_into(sig_hex, alg, &buf) == 0) { return 0; }
+        return ed25519_verify(key, str_data(msg), str_len(msg), &buf);
+    }
+    if (alg == SIG_ALG_ML_DSA_65) {
+        if (_sig_decode_into(sig_hex, alg, &buf) == 0) { return 0; }
+        if (mldsa65_verify(&buf, str_data(msg), str_len(msg), key) == 0) { return 1; }
+        return 0;
+    }
+    if (alg == SIG_ALG_HYBRID) {
+        # Both slots must be populated, well-formed and verify.
+        var ed[64];
+        if (load64(vk + 16) == 0) { return 0; }
+        if (_sig_decode_into(sig_hex, SIG_ALG_ED25519, &ed) == 0) { return 0; }
+        if (_sig_decode_into(sig_hex_2, SIG_ALG_ML_DSA_65, &buf) == 0) { return 0; }
+        return sigil_verify_hybrid(str_data(msg), str_len(msg), &ed, key, &buf, load64(vk + 16), SIG_ALG_HYBRID);
+    }
+    sakshi_warn("signing: unknown algorithm in verify", 36);
+    return 0;
+}
+
+# What every keygen does when sigil cannot derive the key: nothing is returned.
+fn _keygen_failed(sk) {
+    sakshi_error("signing: key derivation failed; no key", 38);
+    fl_free(sk);
+    return 0;
 }
 
 # ⚠ 2.11.4: A KEYGEN WITH NO RANDOM BYTES RETURNS 0, NOT A KEY.
@@ -100,22 +165,7 @@ fn signing_key_generate() {
         sakshi_error("signing: no random bytes; no key generated", 42);
         return 0;
     }
-    var sk = fl_alloc(72);
-    var sk_bytes = alloc(64);
-    var pk_bytes = alloc(32);
-    var seed = alloc(32);
-    memcpy(seed, &seed_stack, 32);
-    ed25519_keypair(seed, sk_bytes, pk_bytes);
-    store64(sk, sk_bytes);
-    store64(sk + 8, pk_bytes);
-    store64(sk + 16, SIG_ALG_ED25519);
-    store64(sk + 24, 0);
-    store64(sk + 32, 0);
-    store64(sk + 40, seed);
-    store64(sk + 48, 0);  # bytes_2     — unused for single-alg
-    store64(sk + 56, 0);  # pub_bytes_2 — unused for single-alg
-    store64(sk + 64, 0);  # seed_2      — unused for single-alg
-    return sk;
+    return signing_key_from_seed(&seed_stack);
 }
 
 # ML-DSA-65 keygen. Same struct shape — only the buffer sizes
@@ -135,7 +185,7 @@ fn signing_key_generate_mldsa() {
     var pk_bytes = alloc(MLDSA65_PK_BYTES);
     var seed = alloc(32);
     memcpy(seed, &seed_stack, 32);
-    mldsa65_keypair_from_seed(seed, pk_bytes, sk_bytes);
+    if (mldsa65_keypair_from_seed(seed, pk_bytes, sk_bytes) != 0) { return _keygen_failed(sk); }
     store64(sk, sk_bytes);
     store64(sk + 8, pk_bytes);
     store64(sk + 16, SIG_ALG_ML_DSA_65);
@@ -170,13 +220,13 @@ fn signing_key_generate_hybrid() {
     var ed_pk = alloc(32);
     var ed_seed = alloc(32);
     memcpy(ed_seed, &seeds_stack, 32);
-    ed25519_keypair(ed_seed, ed_sk, ed_pk);
+    if (ed25519_keypair(ed_seed, ed_sk, ed_pk) != 0) { return _keygen_failed(sk); }
     # Slot 2: ML-DSA-65
     var pq_sk = alloc(MLDSA65_SK_BYTES);
     var pq_pk = alloc(MLDSA65_PK_BYTES);
     var pq_seed = alloc(32);
     memcpy(pq_seed, &seeds_stack + 32, 32);
-    mldsa65_keypair_from_seed(pq_seed, pq_pk, pq_sk);
+    if (mldsa65_keypair_from_seed(pq_seed, pq_pk, pq_sk) != 0) { return _keygen_failed(sk); }
     # Pack
     store64(sk, ed_sk);
     store64(sk + 8, ed_pk);
@@ -190,20 +240,26 @@ fn signing_key_generate_hybrid() {
     return sk;
 }
 
+# An Ed25519 key from its 32-byte seed, or 0 without one. ⚠ The seed is copied, so the
+# caller's may go, and signing_key_zeroize clears the key's own: through 2.14.0 it cleared
+# 32 bytes of whatever was then at the caller's address.
 fn signing_key_from_seed(seed) {
+    if (seed == 0) { return 0; }
     var sk = fl_alloc(72);
     var sk_bytes = alloc(64);
     var pk_bytes = alloc(32);
-    ed25519_keypair(seed, sk_bytes, pk_bytes);
+    var own = alloc(32);
+    memcpy(own, seed, 32);
+    if (ed25519_keypair(own, sk_bytes, pk_bytes) != 0) { return _keygen_failed(sk); }
     store64(sk, sk_bytes);
     store64(sk + 8, pk_bytes);
     store64(sk + 16, SIG_ALG_ED25519);
     store64(sk + 24, 0);
     store64(sk + 32, 0);
-    store64(sk + 40, seed);
-    store64(sk + 48, 0);
-    store64(sk + 56, 0);
-    store64(sk + 64, 0);
+    store64(sk + 40, own);
+    store64(sk + 48, 0);  # bytes_2     — unused for single-alg
+    store64(sk + 56, 0);  # pub_bytes_2 — unused for single-alg
+    store64(sk + 64, 0);  # seed_2      — unused for single-alg
     return sk;
 }
 
@@ -213,6 +269,7 @@ fn signing_key_from_seed(seed) {
 #   - bytes_2 (slot 2) is ML-DSA-65 sk for HYBRID, 0 otherwise.
 #   - both seeds, when present.
 fn signing_key_zeroize(sk) {
+    if (sk == 0) { return 0; }
     if (signing_key_zeroized(sk) == 1) { return 0; }
     var alg = signing_key_algorithm(sk);
     if (alg == SIG_ALG_HYBRID) {
@@ -235,6 +292,7 @@ fn signing_key_zeroize(sk) {
 # fetched via `signing_key_verifying_hex_2`. Single-alg returns
 # the only pk it has.
 fn signing_key_verifying_hex(sk) {
+    if (sk == 0) { return 0; }
     var alg = signing_key_algorithm(sk);
     if (alg == SIG_ALG_HYBRID) {
         # Slot 1 holds the 32-byte Ed25519 pk.
@@ -248,6 +306,7 @@ fn signing_key_verifying_hex(sk) {
 # the empty Str otherwise so callers can drop into a single
 # straight-line build of entry_sig without alg-branching.
 fn signing_key_verifying_hex_2(sk) {
+    if (sk == 0) { return 0; }
     var alg = signing_key_algorithm(sk);
     if (alg == SIG_ALG_HYBRID) {
         # Slot 2 holds the 1952-byte ML-DSA-65 pk.
@@ -301,6 +360,7 @@ fn verifying_key_from_bytes_alg(bytes, alg) {
 # Hybrid constructor — takes both pk byte buffers. ed_bytes must
 # be 32 bytes; pq_bytes must be MLDSA65_PK_BYTES.
 fn verifying_key_from_bytes_hybrid(ed_bytes, pq_bytes) {
+    if (ed_bytes == 0 || pq_bytes == 0) { return 0; }
     var vk = fl_alloc(24);
     var ed_pk = alloc(32);
     var pq_pk = alloc(MLDSA65_PK_BYTES);
@@ -312,7 +372,24 @@ fn verifying_key_from_bytes_hybrid(ed_bytes, pq_bytes) {
     return vk;
 }
 
+# A single-algorithm key from its hex, as verifying_key_to_hex writes it, or 0 when it is
+# not exactly that algorithm's key length in hex. 2.15.0.
+#
+# ⚠ The hex must come from where you keep the signer's key. entry_sig_verifying_key is
+# whatever the signature's author wrote: it can help you look a key up, never be one.
+fn verifying_key_from_hex(hex, alg) {
+    var n = _sig_pk_bytes(alg);
+    if (hex == 0 || n == 0) { return 0; }
+    if (str_len(hex) != n * 2) { return 0; }
+    var buf[1952];
+    if (hex_decode_into(str_data(hex), n * 2, &buf) == 0) { return 0; }
+    return verifying_key_from_bytes_alg(&buf, alg);
+}
+
+# 0 for no key: a generator answers that when it gets no random bytes. So do the functions
+# here that take a key (2.15.0).
 fn verifying_key_from_signing(sk) {
+    if (sk == 0) { return 0; }
     var alg = signing_key_algorithm(sk);
     if (alg == SIG_ALG_HYBRID) {
         return verifying_key_from_bytes_hybrid(load64(sk + 8), load64(sk + 56));
@@ -321,6 +398,7 @@ fn verifying_key_from_signing(sk) {
 }
 
 fn verifying_key_to_hex(vk) {
+    if (vk == 0) { return 0; }
     var alg = verifying_key_algorithm(vk);
     if (alg == SIG_ALG_HYBRID) {
         # Return only the Ed25519 portion for backward compat with
@@ -333,6 +411,7 @@ fn verifying_key_to_hex(vk) {
 }
 
 fn verifying_key_to_hex_2(vk) {
+    if (vk == 0) { return 0; }
     var alg = verifying_key_algorithm(vk);
     if (alg == SIG_ALG_HYBRID) {
         return hex_encode_str(load64(vk + 16), MLDSA65_PK_BYTES);
@@ -388,51 +467,29 @@ fn entry_sig_new_hybrid(ehash, ed_sig, ed_vk, key_id, algorithm, pq_sig, pq_vk) 
 # both signatures and both verifying-key hexes.
 # ================================================================
 
+# 0 when the key does not sign: it was zeroized, or sigil failed.
 fn sign_entry(sk, e) {
     sakshi_debug("signing: sign entry", 19);
+    if (_signing_key_ready(sk) == 0) { return 0; }
     var ehash = entry_hash(e);
     var alg = signing_key_algorithm(sk);
-    if (alg == SIG_ALG_HYBRID) {
-        return _sign_entry_hybrid(sk, ehash);
-    }
-    var sig_size = _sig_sig_bytes(alg);
-    var sig_buf = alloc(sig_size);
-    if (alg == SIG_ALG_ED25519) {
-        ed25519_sign(load64(sk), str_data(ehash), str_len(ehash), sig_buf);
-    } elif (alg == SIG_ALG_ML_DSA_65) {
-        # mldsa65_sign argument order: (sig_out, msg, msglen, sk).
-        mldsa65_sign(sig_buf, str_data(ehash), str_len(ehash), load64(sk));
-    } else {
-        sakshi_warn("signing: unknown algorithm in sign_entry", 40);
-        return 0;
-    }
-    var sig_hex = hex_encode_str(sig_buf, sig_size);
-    var vk_hex = signing_key_verifying_hex(sk);
     var kid = signing_key_key_id(sk);
     var alg_cstr = sig_alg_name(alg);
-    var alg_str = str_new(alg_cstr, strlen(alg_cstr));
-    return entry_sig_new(ehash, sig_hex, vk_hex, kid, alg_str);
-}
-
-# Hybrid sign — produces Ed25519 + ML-DSA-65 signatures over the
-# same entry hash and packs both into the entry_sig slots.
-fn _sign_entry_hybrid(sk, ehash) {
-    var ed_sig_buf = alloc(64);
-    ed25519_sign(load64(sk), str_data(ehash), str_len(ehash), ed_sig_buf);
-    var pq_sig_buf = alloc(MLDSA65_SIG_BYTES);
-    mldsa65_sign(pq_sig_buf, str_data(ehash), str_len(ehash), load64(sk + 48));
-    var ed_sig_hex = hex_encode_str(ed_sig_buf, 64);
-    var pq_sig_hex = hex_encode_str(pq_sig_buf, MLDSA65_SIG_BYTES);
-    var ed_vk_hex = signing_key_verifying_hex(sk);
-    var pq_vk_hex = signing_key_verifying_hex_2(sk);
-    var kid = signing_key_key_id(sk);
-    var alg_cstr = sig_alg_name(SIG_ALG_HYBRID);
-    var alg_str = str_new(alg_cstr, strlen(alg_cstr));
-    return entry_sig_new_hybrid(ehash, ed_sig_hex, ed_vk_hex, kid, alg_str, pq_sig_hex, pq_vk_hex);
+    if (alg == SIG_ALG_HYBRID) {
+        var ed_hex = _sign_hex(SIG_ALG_ED25519, load64(sk), ehash);
+        var pq_hex = _sign_hex(SIG_ALG_ML_DSA_65, load64(sk + 48), ehash);
+        if (ed_hex == 0 || pq_hex == 0) { return 0; }
+        return entry_sig_new_hybrid(ehash, ed_hex, signing_key_verifying_hex(sk), kid,
+          str_new(alg_cstr, strlen(alg_cstr)), pq_hex, signing_key_verifying_hex_2(sk));
+    }
+    var sig_hex = _sign_hex(alg, load64(sk), ehash);
+    if (sig_hex == 0) { return 0; }
+    return entry_sig_new(ehash, sig_hex, signing_key_verifying_hex(sk), kid, str_new(alg_cstr, strlen(alg_cstr)));
 }
 
 fn sign_entry_with_key_id(sk, e, key_id) {
     var es = sign_entry(sk, e);
+    if (es == 0) { return 0; }
     store64(es + 24, key_id);
     return es;
 }
@@ -459,39 +516,7 @@ fn verify_entry_signature(vk, e, es) {
         return 0;
     }
 
-    var alg = verifying_key_algorithm(vk);
-    if (alg == SIG_ALG_ED25519 || alg == SIG_ALG_ML_DSA_65) {
-        # 2.8.12 — length AND hex validity, in one place. See
-        # _sig_decode_checked: 2.8.11 checked only the length, and a non-hex
-        # signature decoded to a null pointer that went straight to sigil.
-        var sig_bytes = _sig_decode_checked(entry_sig_signature(es),
-          _sig_sig_hex_len(alg));
-        if (sig_bytes == 0) { return 0; }
-        if (alg == SIG_ALG_ED25519) {
-            return ed25519_verify(load64(vk), str_data(sig_ehash),
-              str_len(sig_ehash), sig_bytes);
-        }
-        if (mldsa65_verify(sig_bytes, str_data(sig_ehash),
-            str_len(sig_ehash), load64(vk)) == 0) {
-            return 1;
-        }
-        return 0;
-    } elif (alg == SIG_ALG_HYBRID) {
-        # Both slots must be populated, well-formed and verify.
-        var ed_sig_bytes = _sig_decode_checked(entry_sig_signature(es),
-          _sig_sig_hex_len(SIG_ALG_ED25519));
-        if (ed_sig_bytes == 0) { return 0; }
-        var pq_sig_bytes = _sig_decode_checked(entry_sig_signature_2(es),
-          _sig_sig_hex_len(SIG_ALG_ML_DSA_65));
-        if (pq_sig_bytes == 0) { return 0; }
-        if (load64(vk) == 0 || load64(vk + 16) == 0) { return 0; }
-        return sigil_verify_hybrid(str_data(sig_ehash), str_len(sig_ehash),
-          ed_sig_bytes, load64(vk),
-          pq_sig_bytes, load64(vk + 16),
-          SIG_ALG_HYBRID);
-    }
-    sakshi_warn("signing: unknown algorithm in verify", 36);
-    return 0;
+    return _verify_hex(vk, sig_ehash, entry_sig_signature(es), entry_sig_signature_2(es));
 }
 
 # ================================================================
@@ -504,32 +529,19 @@ fn verify_entry_signature(vk, e, es) {
 # delimited concat of the two hex sigs into the single Str field;
 # verify_tree_head splits and dispatches sigil_verify_hybrid.
 
+# 0 when the key does not sign, as sign_entry.
 fn sign_tree_head(sk, root_hash) {
+    if (_signing_key_ready(sk) == 0) { return 0; }
     var alg = signing_key_algorithm(sk);
-    if (alg == SIG_ALG_HYBRID) {
-        var ed_sig_buf = alloc(64);
-        ed25519_sign(load64(sk), str_data(root_hash), str_len(root_hash), ed_sig_buf);
-        var pq_sig_buf = alloc(MLDSA65_SIG_BYTES);
-        mldsa65_sign(pq_sig_buf, str_data(root_hash), str_len(root_hash), load64(sk + 48));
-        var ed_hex = hex_encode_str(ed_sig_buf, 64);
-        var pq_hex = hex_encode_str(pq_sig_buf, MLDSA65_SIG_BYTES);
-        var sb = str_builder_new();
-        str_builder_add_str(sb, ed_hex);
-        str_builder_add_cstr(sb, "|");
-        str_builder_add_str(sb, pq_hex);
-        return str_builder_build(sb);
-    }
-    var sig_size = _sig_sig_bytes(alg);
-    var sig_buf = alloc(sig_size);
-    if (alg == SIG_ALG_ED25519) {
-        ed25519_sign(load64(sk), str_data(root_hash), str_len(root_hash), sig_buf);
-    } elif (alg == SIG_ALG_ML_DSA_65) {
-        mldsa65_sign(sig_buf, str_data(root_hash), str_len(root_hash), load64(sk));
-    } else {
-        sakshi_warn("signing: unknown algorithm in sign_tree_head", 44);
-        return str_from("");
-    }
-    return hex_encode_str(sig_buf, sig_size);
+    if (alg != SIG_ALG_HYBRID) { return _sign_hex(alg, load64(sk), root_hash); }
+    var ed_hex = _sign_hex(SIG_ALG_ED25519, load64(sk), root_hash);
+    var pq_hex = _sign_hex(SIG_ALG_ML_DSA_65, load64(sk + 48), root_hash);
+    if (ed_hex == 0 || pq_hex == 0) { return 0; }
+    var sb = str_builder_new();
+    str_builder_add_str(sb, ed_hex);
+    str_builder_add_cstr(sb, "|");
+    str_builder_add_str(sb, pq_hex);
+    return str_builder_build(sb);
 }
 
 fn verify_tree_head(vk, root_hash, sig_hex) {
@@ -540,40 +552,16 @@ fn verify_tree_head(vk, root_hash, sig_hex) {
     # attacker-supplied proof, so this was a remote crash in the verifier.
     if (vk == 0 || root_hash == 0 || sig_hex == 0) { return 0; }
     if (str_len(root_hash) == 0) { return 0; }
-    var alg = verifying_key_algorithm(vk);
-    if (alg == SIG_ALG_ED25519 || alg == SIG_ALG_ML_DSA_65) {
-        var sig_bytes = _sig_decode_checked(sig_hex, _sig_sig_hex_len(alg));
-        if (sig_bytes == 0) { return 0; }
-        if (alg == SIG_ALG_ED25519) {
-            return ed25519_verify(load64(vk), str_data(root_hash),
-              str_len(root_hash), sig_bytes);
-        }
-        if (mldsa65_verify(sig_bytes, str_data(root_hash),
-            str_len(root_hash), load64(vk)) == 0) {
-            return 1;
-        }
-        return 0;
-    } elif (alg == SIG_ALG_HYBRID) {
-        # Split the `|`-delimited Ed25519 hex | ML-DSA-65 hex.
-        # ⚠ 2.8.12 — the HYBRID arm used to skip the 2.8.11 length guard
-        # entirely (it was written as `if (alg != SIG_ALG_HYBRID)`), so both
-        # halves reached hex_decode_str unvalidated.
-        var pipe = _sig_find_pipe(sig_hex);
-        if (pipe < 0) { return 0; }
-        var ed_bytes = _sig_decode_checked(str_substr(sig_hex, 0, pipe),
-          _sig_sig_hex_len(SIG_ALG_ED25519));
-        if (ed_bytes == 0) { return 0; }
-        var pq_bytes = _sig_decode_checked(
-          str_substr(sig_hex, pipe + 1, str_len(sig_hex)),
-          _sig_sig_hex_len(SIG_ALG_ML_DSA_65));
-        if (pq_bytes == 0) { return 0; }
-        if (load64(vk) == 0 || load64(vk + 16) == 0) { return 0; }
-        return sigil_verify_hybrid(str_data(root_hash), str_len(root_hash),
-          ed_bytes, load64(vk),
-          pq_bytes, load64(vk + 16),
-          SIG_ALG_HYBRID);
-    }
-    return 0;
+    if (verifying_key_algorithm(vk) != SIG_ALG_HYBRID) { return _verify_hex(vk, root_hash, sig_hex, 0); }
+    # Split the `|`-delimited Ed25519 hex | ML-DSA-65 hex. The two halves are boxes over
+    # `sig_hex`, not copies.
+    var pipe = _sig_find_pipe(sig_hex);
+    if (pipe < 0) { return 0; }
+    var ed[16];
+    var pq[16];
+    _str_box_into(&ed, str_data(sig_hex), pipe);
+    _str_box_into(&pq, str_data(sig_hex) + pipe + 1, str_len(sig_hex) - pipe - 1);
+    return _verify_hex(vk, root_hash, &ed, &pq);
 }
 
 # Find the byte offset of the first `|` in `s`, or -1 if none.

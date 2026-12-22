@@ -21,7 +21,7 @@ fn _sb_json_str_or_null(sb, s) {
 
 fn _sb_proof_entry(sb, e) {
     str_builder_add_cstr(sb, "    {\"id\":\"");
-    _sb_json_escape(sb, uuid_format(entry_id(e)));
+    _sb_uuid(sb, entry_id(e));
     str_builder_add_cstr(sb, "\",\"timestamp\":\"");
     _sb_json_escape(sb, entry_timestamp(e));
     str_builder_add_cstr(sb, "\",\"severity\":\"");
@@ -30,28 +30,21 @@ fn _sb_proof_entry(sb, e) {
     _sb_json_escape(sb, entry_source(e));
     str_builder_add_cstr(sb, "\",\"action\":\"");
     _sb_json_escape(sb, entry_action(e));
-    # `details` is a nested JSON value here (unlike the JSONL record, which
-    # stores it as an escaped string), and _pfj_parse_one_entry reads it back
-    # as a raw span — so the format stays as-is for well-formed input.
+    # `details` is a nested JSON value here (unlike the JSONL record, which stores it as
+    # an escaped string), and is read back as a raw span. A well-formed value is balanced
+    # and self-delimiting, so it cannot escape its position (2.8.11).
     #
-    # 2.8.11 — but it is now VALIDATED first. Emitting arbitrary bytes into a
-    # JSON value position let a crafted `details` close its own value and
-    # inject sibling keys: details of `1,"hash":"FORGED"` produced a record
-    # with two "hash" keys, and _pfj_find_key_at takes the first. The import
-    # still failed verify_chain (which recomputes the hash), so this corrupts
-    # a proof rather than forging a passing one — but a proof that cannot be
-    # parsed back is a broken artifact either way, and malformed details also
-    # simply produced an unparseable file.
-    #
-    # A well-formed JSON value is balanced and self-delimiting, so it cannot
-    # escape its position. Anything else is emitted as null and logged.
+    # 2.15.0: anything else, plain text or nothing, goes out as `details_text`, an escaped
+    # string beside a null. It went out as the null alone, and the entry came back with
+    # another hash: a valid proof over it stopped verifying once saved.
     str_builder_add_cstr(sb, "\",\"details\":");
     var det = entry_details(e);
     if (det != 0 && canonical_json_is_valid(det) == 1) {
         str_builder_add(sb, det);
     } else {
-        sakshi_error("proof_json: entry details is not well-formed JSON, emitted as null", 66);
-        str_builder_add_cstr(sb, "null");
+        str_builder_add_cstr(sb, "null,\"details_text\":\"");
+        _sb_json_escape(sb, det);
+        str_builder_putc(sb, 34);
     }
     str_builder_add_cstr(sb, ",\"agent_id\":");
     _sb_json_str_or_null(sb, entry_agent_id(e));
@@ -78,9 +71,9 @@ fn _sb_proof_inclusion(sb, mp) {
     str_builder_add_cstr(sb, "    {\"index\":");
     str_builder_add_int(sb, merkle_proof_index(mp));
     str_builder_add_cstr(sb, ",\"leaf\":\"");
-    str_builder_add(sb, merkle_proof_leaf(mp));
+    _sb_json_escape(sb, merkle_proof_leaf(mp));
     str_builder_add_cstr(sb, "\",\"root\":\"");
-    str_builder_add(sb, merkle_proof_root(mp));
+    _sb_json_escape(sb, merkle_proof_root(mp));
     # Path entries are emitted as `{"h":"<hex>","s":<0|1>}` so the
     # side bit survives round-trip — merkle_verify_proof needs it to
     # decide left vs right hash ordering at each level. Pre-2.6.0
@@ -94,7 +87,7 @@ fn _sb_proof_inclusion(sb, mp) {
         if (i > 0) { str_builder_add_cstr(sb, ","); }
         var node = vec_get(path, i);
         str_builder_add_cstr(sb, "{\"h\":\"");
-        str_builder_add(sb, proof_node_hash(node));
+        _sb_json_escape(sb, proof_node_hash(node));
         str_builder_add_cstr(sb, "\",\"s\":");
         str_builder_add_int(sb, proof_node_side(node));
         str_builder_add_cstr(sb, "}");
@@ -107,13 +100,13 @@ fn _sb_proof_inclusion(sb, mp) {
 fn _sb_proof_anchor(sb, a) {
     str_builder_add_cstr(sb, "  \"anchor\": {\n");
     str_builder_add_cstr(sb, "    \"merkle_root\": \"");
-    str_builder_add(sb, anchor_merkle_root(a));
+    _sb_json_escape(sb, anchor_merkle_root(a));
     str_builder_add_cstr(sb, "\",\n    \"entry_count\": ");
     str_builder_add_int(sb, anchor_entry_count(a));
     str_builder_add_cstr(sb, ",\n    \"chain_head\": \"");
-    str_builder_add(sb, anchor_chain_head(a));
+    _sb_json_escape(sb, anchor_chain_head(a));
     str_builder_add_cstr(sb, "\",\n    \"hash\": \"");
-    str_builder_add(sb, anchor_hash(a));
+    _sb_json_escape(sb, anchor_hash(a));
     str_builder_add_cstr(sb, "\"\n  }");
     return 0;
 }
@@ -142,502 +135,197 @@ fn _sb_proof_anchor(sb, a) {
 #   - The hash_algorithm field on entries is preserved (really, since
 #     2.8.12 — before that it was emitted nowhere and hardcoded on parse).
 #
-# lib/json.cyr is a flat parser; the proof shape has nested values
-# (especially per-entry `details` which can itself be a full JSON
-# object). This file implements the handful of byte-walker primitives
-# needed to handle that without pulling in a general nested parser.
+# ⚠ 2.15.0: the document must be one well-formed JSON value and nothing after it, each
+# key libro knows at most once, and every part of the evidence must read, or the answer is
+# 0. The
+# walkers here took the first of two keys where most readers take the last, 3e6 for 3,
+# and left out an inclusion they could not read: a proof libro called valid could say
+# something else to everyone else. Extra keys are let through at the top, beside the
+# evidence, and nowhere inside it.
+#
+# ⚠ Two things in a document that verifies are still only what somebody wrote: a key libro
+# does not know, and the ANCHOR. It must be null or have its four fields, but nothing
+# checks what they say (see above), and pv_anchor_valid is -1, "none", for it. Take an
+# anchor from the anchor, never from a proof document.
+#
+# The document is copied, and its strings are decoded in
+# the copy, where they lie.
 
-fn _pfj_skip_ws(d, p, end) {
-    while (p < end) {
-        var c = load8(d + p) & 0xFF;
-        if (c != 32 && c != 9 && c != 10 && c != 13) { return p; }
-        p = p + 1;
-    }
-    return p;
+# The string at span `i` of `sp`, copied; `none` when there is no such member or, if it is
+# not 0, for null; 0 for anything else.
+fn _pfj_text(d, sp, i, none) {
+    var v = str_data(sp + i * 16);
+    if (v == 0) { return none; }
+    if ((load8(d + v) & 0xFF) == 110) { return none; }
+    var box[16];
+    if (_json_text(d, v, str_len(sp + i * 16), &box) == 0) { return 0; }
+    return str_clone(&box);
 }
 
-# Skip one JSON value starting at p. Handles strings (with \" escapes),
-# objects, arrays, numbers, true/false/null. Returns position after the
-# value, or -1 on malformed input.
-fn _pfj_skip_value(d, p, end) {
-    p = _pfj_skip_ws(d, p, end);
-    if (p >= end) { return -1; }
-    var c = load8(d + p) & 0xFF;
-    if (c == 34) {
-        # string
-        p = p + 1;
-        while (p < end) {
-            var x = load8(d + p) & 0xFF;
-            if (x == 92) { p = p + 2; }
-            else {
-                if (x == 34) { return p + 1; }
-                else { p = p + 1; }
-            }
-        }
-        return -1;
+fn _pfj_tree_head(d, v, vend) {
+    var sp[96];
+    if (_json_members(d, v, vend, "root tree_size timestamp signature verifying_key algorithm", 1, &sp) == 0) {
+        return 0;
     }
-    if (c == 123 || c == 91) {
-        # object {} or array []
-        var depth = 1;
-        p = p + 1;
-        while (p < end && depth > 0) {
-            var x = load8(d + p) & 0xFF;
-            if (x == 34) {
-                # skip embedded string
-                p = p + 1;
-                var done_str = 0;
-                while (p < end && done_str == 0) {
-                    var y = load8(d + p) & 0xFF;
-                    if (y == 92) { p = p + 2; }
-                    else {
-                        if (y == 34) { p = p + 1; done_str = 1; }
-                        else { p = p + 1; }
-                    }
-                }
-            } else {
-                if (x == 123 || x == 91) {
-                    depth = depth + 1;
-                    p = p + 1;
-                } else {
-                    if (x == 125 || x == 93) {
-                        depth = depth - 1;
-                        p = p + 1;
-                    } else {
-                        p = p + 1;
-                    }
-                }
-            }
-        }
-        if (depth != 0) { return -1; }
-        return p;
-    }
-    # Scalar — scan until ,}] or whitespace
-    while (p < end) {
-        var x = load8(d + p) & 0xFF;
-        if (x == 44 || x == 125 || x == 93 || x == 32 || x == 9 || x == 10 || x == 13) { return p; }
-        p = p + 1;
-    }
-    return p;
+    var root = _pfj_text(d, &sp, 0, 0);
+    var stamp = _pfj_text(d, &sp, 2, 0);
+    if (root == 0 || stamp == 0 || load64(&sp + 16) == 0) { return 0; }
+    var size, ok = _json_count(d, load64(&sp + 16), load64(&sp + 24));
+    if (ok == 0) { return 0; }
+    var none = libro_empty_str();
+    var sig = _pfj_text(d, &sp, 3, none);
+    var vk = _pfj_text(d, &sp, 4, none);
+    # ⚠ 2.8.11 — `sth.algorithm` is a Str SLOT, not an integer: re-emitting a proof calls
+    # str_len on it, and an int stored here crashed the process.
+    var alg = _pfj_text(d, &sp, 5, none);
+    if (sig == 0 || vk == 0 || alg == 0) { return 0; }
+    if (str_len(alg) == 0) { alg = 0; }
+    # 2.8.12 — construct WITH the parsed timestamp: the signature covers it.
+    return sth_new_at(root, size, stamp, sig, vk, alg);
 }
 
-# Extract a quoted string starting at p (must point at `"`). Returns
-# (end_pos, cloned Str) packed — but Cyrius 5.4.2 caps multi-return at
-# 2, so we return end_pos via global and the Str as the function value.
-var _pfj_end_pos = 0;
-
-fn _pfj_parse_string(d, p, end) {
-    # ⚠ 2.8.12 — DELEGATES to json_str_decode, the library's one decoder.
-    #
-    # This was a third, independent unescape loop whose comment said "we only
-    # emit \" \\ \n \r \t \/ in _sb_json_escape". That stopped being true in
-    # 2.8.11, when _sb_json_escape gained the \u00XX form for control bytes
-    # without a C0 shorthand — and this loop's fallback is "copy the byte
-    # after the backslash as-is", so it turned \u0041 into the four literal
-    # characters u0041. A proof carrying any such byte came back CORRUPTED,
-    # and since 2.8.11 also put hash_algorithm in the preimage, corrupted
-    # meant a failed verification rather than a visible error.
-    #
-    # Writer and reader living in different files with independently
-    # maintained escape tables is the drift this release stopped tolerating:
-    # json_str_decode is now the only decoder, matched by the one escaper.
-    p = _pfj_skip_ws(d, p, end);
-    var out, np = json_str_decode(d, p, end);
-    if (out == 0) { _pfj_end_pos = 0 - 1; return 0; }
-    _pfj_end_pos = np;
-    return out;
-}
-
-# Parse an integer (possibly negative) at p. Returns the int, sets _pfj_end_pos.
-fn _pfj_parse_int(d, p, end) {
-    p = _pfj_skip_ws(d, p, end);
-    if (p >= end) { _pfj_end_pos = -1; return 0; }
-    var neg = 0;
-    if ((load8(d + p) & 0xFF) == 45) { neg = 1; p = p + 1; }
-    var n = 0;
-    var started = 0;
-    while (p < end) {
-        var c = load8(d + p) & 0xFF;
-        if (c >= 48 && c <= 57) {
-            n = n * 10 + (c - 48);
-            started = 1;
-            p = p + 1;
-        } else { break; }
-    }
-    if (started == 0) { _pfj_end_pos = -1; return 0; }
-    _pfj_end_pos = p;
-    if (neg == 1) { return -n; }
-    return n;
-}
-
-# Match a literal at p (returns end pos on match, or -1).
-fn _pfj_match_literal(d, p, end, lit, lit_len) {
-    p = _pfj_skip_ws(d, p, end);
-    if (p + lit_len > end) { return -1; }
+# One entry, or 0. As a log record (_fs_record_into), but for `details`, which is JSON
+# here, or null with the text in `details_text`.
+fn _pfj_entry(d, v, vend) {
+    var sp[176];
+    if (_json_members(d, v, vend, _pfj_entry_keys, 1, &sp) == 0) { return 0; }
+    var blk[248];
+    var boxes = &blk + 88;
     var i = 0;
-    while (i < lit_len) {
-        if ((load8(d + p + i) & 0xFF) != (load8(lit + i) & 0xFF)) { return -1; }
-        i = i + 1;
+    while (i < 10) {
+        var box = boxes + i * 16;
+        var at = load64(&sp + i * 16);
+        var to = load64(&sp + i * 16 + 8);
+        _str_box_into(box, "", 0);
+        if (at == 0) {
+            # Only an agent may be left out; an algorithm too, in proofs from before
+            # 2.8.12, none of which verifies.
+            if (i != 6 && i != 9) { return 0; }
+        } elif (i == 5) {
+            _str_box_into(box, d + at, to - at);
+        } elif (_json_text(d, at, to, box) == 0) {
+            if (i != 6 || (load8(d + at) & 0xFF) != 110) { return 0; }
+        }
+        i += 1;
     }
-    return p + lit_len;
+    var tx = load64(&sp + 160);
+    if (tx != 0) {
+        # One way to write each entry: null here, and text that is not JSON there.
+        if ((load8(str_data(boxes + 80)) & 0xFF) != 110) { return 0; }
+        if (_json_text(d, tx, load64(&sp + 168), boxes + 80) == 0) { return 0; }
+        if (canonical_json_is_valid(boxes + 80) == 1) { return 0; }
+    }
+    _entry_from_boxes(&blk, boxes);
+    return _entry_keep(&blk);
 }
 
-# Find the value-start position for key "name" within [p, end). Returns -1 if not found.
-# Assumes we're inside an object — scans key:value pairs, balancing nested braces/strings.
-fn _pfj_find_key_at(d, p, end, key_cstr) {
-    var klen = strlen(key_cstr);
-    p = _pfj_skip_ws(d, p, end);
-    if (p >= end || (load8(d + p) & 0xFF) != 123) { return -1; }
-    p = p + 1;
-    var depth = 1;
-    while (p < end && depth > 0) {
-        p = _pfj_skip_ws(d, p, end);
-        if (p >= end) { return -1; }
-        var c = load8(d + p) & 0xFF;
-        if (c == 125) { return -1; }
-        if (c != 34) {
-            p = p + 1;
-            continue;
-        }
-        # At a key string
-        var key_start = p + 1;
-        var kp = key_start;
-        var key_done = 0;
-        while (kp < end && key_done == 0) {
-            var x = load8(d + kp) & 0xFF;
-            if (x == 92) { kp = kp + 2; }
-            else {
-                if (x == 34) { key_done = 1; }
-                else { kp = kp + 1; }
-            }
-        }
-        if (kp >= end) { return -1; }
-        var this_klen = kp - key_start;
-        # Skip colon
-        var ap = kp + 1;
-        ap = _pfj_skip_ws(d, ap, end);
-        if (ap >= end || (load8(d + ap) & 0xFF) != 58) { return -1; }
-        ap = _pfj_skip_ws(d, ap + 1, end);
-        # Compare key
-        if (this_klen == klen && memeq(d + key_start, key_cstr, klen) == 1) {
-            return ap;
-        }
-        # Skip value, then a comma or closing brace
-        var after_val = _pfj_skip_value(d, ap, end);
-        if (after_val < 0) { return -1; }
-        after_val = _pfj_skip_ws(d, after_val, end);
-        if (after_val >= end) { return -1; }
-        var sep = load8(d + after_val) & 0xFF;
-        if (sep == 125) { return -1; }
-        if (sep != 44) { return -1; }
-        p = after_val + 1;
-    }
-    return -1;
-}
+var _pfj_entry_keys =
+"id timestamp severity source action details agent_id prev_hash hash hash_algorithm details_text";
 
-# Parse an optional "null | string" field at p. Returns 0 for null, Str for string.
-# Sets _pfj_end_pos to the position after the value.
-fn _pfj_parse_string_or_null(d, p, end) {
-    p = _pfj_skip_ws(d, p, end);
-    if (p >= end) { _pfj_end_pos = -1; return 0; }
-    # Check for "null"
-    if (p + 4 <= end) {
-        if ((load8(d + p) & 0xFF) == 110 &&
-          (load8(d + p + 1) & 0xFF) == 117 &&
-          (load8(d + p + 2) & 0xFF) == 108 &&
-          (load8(d + p + 3) & 0xFF) == 108) {
-            _pfj_end_pos = p + 4;
-            return 0;
-        }
-    }
-    return _pfj_parse_string(d, p, end);
-}
-
-fn _pfj_parse_tree_head(d, start, end) {
-    var root_pos = _pfj_find_key_at(d, start, end, "root");
-    if (root_pos < 0) { return 0; }
-    var root = _pfj_parse_string(d, root_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var ts_pos = _pfj_find_key_at(d, start, end, "tree_size");
-    if (ts_pos < 0) { return 0; }
-    var tree_size = _pfj_parse_int(d, ts_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var tsp = _pfj_find_key_at(d, start, end, "timestamp");
-    var timestamp = libro_empty_str();
-    if (tsp >= 0) {
-        var t = _pfj_parse_string(d, tsp, end);
-        if (_pfj_end_pos >= 0) { timestamp = t; }
-    }
-
-    var sig_pos = _pfj_find_key_at(d, start, end, "signature");
-    var sig = libro_empty_str();
-    if (sig_pos >= 0) {
-        var s = _pfj_parse_string_or_null(d, sig_pos, end);
-        if (s != 0) { sig = s; }
-    }
-
-    var vk_pos = _pfj_find_key_at(d, start, end, "verifying_key");
-    var vk = libro_empty_str();
-    if (vk_pos >= 0) {
-        var v = _pfj_parse_string_or_null(d, vk_pos, end);
-        if (v != 0) { vk = v; }
-    }
-
-    # ⚠ 2.8.11 — `sth.algorithm` is a Str SLOT, not an integer.
-    #
-    # Every producer stores a Str there: proof_build_signed stores
-    # str_new(sig_alg_name(alg), …) (proof.cyr:98), and the sole consumer,
-    # _sb_json_str_or_null (proof_json.cyr), calls str_len() on it — i.e. a
-    # load at the Str's length offset. This parser stored a raw INT instead:
-    # `var alg = 0` and `alg = 1`
-    # when the JSON said "ML-DSA-65", handed straight to sth_new, which does
-    # an unconditional store into the slot.
-    #
-    # Re-emitting such a proof — the ordinary parse-then-forward flow —
-    # therefore evaluated str_len(1) -> load64(9) and SEGFAULTED. Measured:
-    # proof_to_json(proof_from_json(json)) exits 139 for any JSON whose
-    # tree_head says "algorithm": "ML-DSA-65", so untrusted input crashed the
-    # process. On the Ed25519 and Hybrid paths there was no crash but the
-    # integer 0 read back as "absent", so the algorithm identity of a signed
-    # tree head was silently dropped on every round trip.
-    #
-    # Keep the parsed Str. It round-trips all three algorithms and cannot be
-    # dereferenced as something it is not.
-    var alg_pos = _pfj_find_key_at(d, start, end, "algorithm");
-    var alg = 0;
-    if (alg_pos >= 0) {
-        var a = _pfj_parse_string_or_null(d, alg_pos, end);
-        if (a != 0 && str_len(a) > 0) { alg = a; }
-    }
-
-    # 2.8.12 — construct WITH the parsed timestamp. sth_new stamps the current
-    # time, and since the signature now covers the timestamp, building then
-    # overwriting would leave a head whose signature never verifies.
-    var sth = sth_new_at(root, tree_size, timestamp, sig, vk, alg);
-    return sth;
-}
-
-fn _pfj_parse_one_entry(d, start, end) {
-    # Parse the 10 entry fields.
-    var id_pos = _pfj_find_key_at(d, start, end, "id");
-    if (id_pos < 0) { return 0; }
-    var id_hex = _pfj_parse_string(d, id_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var ts_pos = _pfj_find_key_at(d, start, end, "timestamp");
-    if (ts_pos < 0) { return 0; }
-    var timestamp = _pfj_parse_string(d, ts_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var sev_pos = _pfj_find_key_at(d, start, end, "severity");
-    if (sev_pos < 0) { return 0; }
-    var sev_str = _pfj_parse_string(d, sev_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-    var severity = _parse_severity(sev_str);
-
-    var src_pos = _pfj_find_key_at(d, start, end, "source");
-    if (src_pos < 0) { return 0; }
-    var source = _pfj_parse_string(d, src_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var act_pos = _pfj_find_key_at(d, start, end, "action");
-    if (act_pos < 0) { return 0; }
-    var action = _pfj_parse_string(d, act_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    # details: raw JSON value — grab its substring as-is.
-    var det_pos = _pfj_find_key_at(d, start, end, "details");
-    if (det_pos < 0) { return 0; }
-    var det_start = _pfj_skip_ws(d, det_pos, end);
-    var det_end_pos = _pfj_skip_value(d, det_start, end);
-    if (det_end_pos < 0) { return 0; }
-    var details = str_clone(str_new(d + det_start, det_end_pos - det_start));
-
-    var aid_pos = _pfj_find_key_at(d, start, end, "agent_id");
-    var agent_id = 0;
-    if (aid_pos >= 0) {
-        agent_id = _pfj_parse_string_or_null(d, aid_pos, end);
-    }
-
-    var ph_pos = _pfj_find_key_at(d, start, end, "prev_hash");
-    var prev_hash = libro_empty_str();
-    if (ph_pos >= 0) {
-        var ph = _pfj_parse_string(d, ph_pos, end);
-        if (_pfj_end_pos >= 0) { prev_hash = ph; }
-    }
-
-    var h_pos = _pfj_find_key_at(d, start, end, "hash");
-    if (h_pos < 0) { return 0; }
-    var hash = _pfj_parse_string(d, h_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    # Build the entry with known hash — bypass entry_new which would
-    # recompute. Set fields via derived setters.
-    var e = fl_alloc(88);
-    _filestore_parse_uuid(e, id_hex);
-    entry_set_timestamp(e, timestamp);
-    entry_set_severity(e, severity);
-    entry_set_source(e, source);
-    entry_set_action(e, action);
-    entry_set_details(e, details);
-    entry_set_agent_id(e, agent_id);
-    entry_set_prev_hash(e, prev_hash);
-    entry_set_hash(e, hash);
-    # 2.8.12 — take the parsed value when present. Proofs written before
-    # 2.8.12 have no such key, so fall back to the default rather than
-    # rejecting them.
-    var ha_pos = _pfj_find_key_at(d, start, end, "hash_algorithm");
-    if (ha_pos >= 0) {
-        var ha = _pfj_parse_string(d, ha_pos, end);
-        if (_pfj_end_pos >= 0 && ha != 0 && str_len(ha) > 0) {
-            entry_set_hash_algorithm(e, ha);
-        } else {
-            entry_set_hash_algorithm(e, str_from(HASH_ALGORITHM));
-        }
-    } else {
-        entry_set_hash_algorithm(e, str_from(HASH_ALGORITHM));
-    }
-    return e;
-}
-
-fn _pfj_parse_one_inclusion(d, start, end) {
-    var idx_pos = _pfj_find_key_at(d, start, end, "index");
-    if (idx_pos < 0) { return 0; }
-    var index = _pfj_parse_int(d, idx_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var leaf_pos = _pfj_find_key_at(d, start, end, "leaf");
-    if (leaf_pos < 0) { return 0; }
-    var leaf = _pfj_parse_string(d, leaf_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var root_pos = _pfj_find_key_at(d, start, end, "root");
-    if (root_pos < 0) { return 0; }
-    var root = _pfj_parse_string(d, root_pos, end);
-    if (_pfj_end_pos < 0) { return 0; }
-
-    var path_pos = _pfj_find_key_at(d, start, end, "path");
-    if (path_pos < 0) { return 0; }
-    path_pos = _pfj_skip_ws(d, path_pos, end);
-    if (path_pos >= end || (load8(d + path_pos) & 0xFF) != 91) { return 0; }
-    path_pos = path_pos + 1;
-    # Path entries are proof_node structs. Accept TWO emission shapes:
-    #   2.6.0+: {"h":"<hex>","s":<0|1>}  — lossless, side bit preserved.
-    #   Legacy (pre-2.6): "<hex>"        — side dropped, treat as SIDE_LEFT.
-    # The legacy path produces proof_nodes that can be carried through
-    # the iproof struct but won't pass merkle_verify_proof (correctness
-    # of the path-sides is lost). Round-trip from 2.6.0+ emissions is
-    # fully lossless.
-    var path = vec_new();
-    while (path_pos < end) {
-        path_pos = _pfj_skip_ws(d, path_pos, end);
-        if (path_pos >= end) { return 0; }
-        var c = load8(d + path_pos) & 0xFF;
-        if (c == 93) { break; }
-        if (c == 44) { path_pos = path_pos + 1; continue; }
-        if (c == 123) {
-            # Object form. Find the object's bounds, then look up h + s
-            # inside that range.
-            var obj_end = _pfj_skip_value(d, path_pos, end);
-            if (obj_end < 0) { return 0; }
-            var h_pos = _pfj_find_key_at(d, path_pos, obj_end, "h");
-            if (h_pos < 0) { return 0; }
-            var h = _pfj_parse_string(d, h_pos, obj_end);
-            if (_pfj_end_pos < 0) { return 0; }
-            var s_pos = _pfj_find_key_at(d, path_pos, obj_end, "s");
-            var side = SIDE_LEFT;
-            if (s_pos >= 0) {
-                var sv = _pfj_parse_int(d, s_pos, obj_end);
-                if (sv == SIDE_RIGHT) { side = SIDE_RIGHT; }
-            }
-            vec_push(path, proof_node_new(h, side));
-            path_pos = obj_end;
-        } elif (c == 34) {
-            # Legacy bare-string form. Side defaults to LEFT — this is
-            # lossy and verification of the resulting proof will fail
-            # unless the leaf actually sat on the left at every level.
-            var s = _pfj_parse_string(d, path_pos, end);
-            if (_pfj_end_pos < 0) { return 0; }
-            vec_push(path, proof_node_new(s, SIDE_LEFT));
-            path_pos = _pfj_end_pos;
-        } else {
-            return 0;
-        }
-    }
-
+fn _pfj_inclusion(d, v, vend) {
+    var sp[64];
+    if (_json_members(d, v, vend, "index leaf root path", 1, &sp) == 0) { return 0; }
+    var leaf = _pfj_text(d, &sp, 1, 0);
+    var root = _pfj_text(d, &sp, 2, 0);
+    if (load64(&sp) == 0 || leaf == 0 || root == 0 || load64(&sp + 48) == 0) { return 0; }
+    var index, ok = _json_count(d, load64(&sp), load64(&sp + 8));
+    if (ok == 0) { return 0; }
+    var path = _pfj_list(d, load64(&sp + 48), load64(&sp + 56), 2);
+    if (path == 0) { return 0; }
     return merkle_proof_new(index, leaf, path, root);
 }
 
-# Walk an array `[{...},{...},…]` at pos, calling parser_id for each element.
-# parser_id = 0 → entries; 1 → inclusions. (Cyrius fnptrs on inline callbacks
-# here would work too, but keeping it dispatch-by-id avoids a callback dance.)
-fn _pfj_parse_array(d, pos, end, parser_id) {
+# Path entries. Accept TWO emission shapes:
+#   2.6.0+: {"h":"<hex>","s":<0|1>}  — lossless, side bit preserved.
+#   Legacy (pre-2.6): "<hex>"        — side dropped, treat as SIDE_LEFT.
+# The legacy path produces proof_nodes that can be carried through the iproof struct but
+# won't pass merkle_verify_proof.
+fn _pfj_node(d, v, vend) {
+    var box[16];
+    if (_json_text(d, v, vend, &box) == 1) { return proof_node_new(str_clone(&box), SIDE_LEFT); }
+    var sp[32];
+    if (_json_members(d, v, vend, "h s", 1, &sp) == 0) { return 0; }
+    var h = _pfj_text(d, &sp, 0, 0);
+    if (h == 0 || load64(&sp + 16) == 0) { return 0; }
+    var side, ok = _json_count(d, load64(&sp + 16), load64(&sp + 24));
+    if (ok == 0 || (side != SIDE_LEFT && side != SIDE_RIGHT)) { return 0; }
+    return proof_node_new(h, side);
+}
+
+# The array at d[v] as a vec of what each element is: 0 an entry, 1 an inclusion, 2 a
+# path node. 0 when it is not an array or any element does not read.
+fn _pfj_list(d, v, vend, kind) {
     var out = vec_new();
-    pos = _pfj_skip_ws(d, pos, end);
-    if (pos >= end || (load8(d + pos) & 0xFF) != 91) { return out; }
-    pos = pos + 1;
-    while (pos < end) {
-        pos = _pfj_skip_ws(d, pos, end);
-        if (pos >= end) { return out; }
-        var c = load8(d + pos) & 0xFF;
-        if (c == 93) { return out; }
-        if (c == 44) { pos = pos + 1; continue; }
-        if (c != 123) { return out; }
-        # Find the bounds of this object
-        var obj_end = _pfj_skip_value(d, pos, end);
-        if (obj_end < 0) { return out; }
+    var pos = v;
+    while (pos >= 0) {
+        var at, end = _arr_next(d, v, pos, vend);
+        if (at < 0) { return 0; }
+        if (at == 0) { return out; }
         var item = 0;
-        if (parser_id == 0) {
-            item = _pfj_parse_one_entry(d, pos, obj_end);
-        } else {
-            item = _pfj_parse_one_inclusion(d, pos, obj_end);
-        }
-        if (item != 0) { vec_push(out, item); }
-        pos = obj_end;
+        if (kind == 0) { item = _pfj_entry(d, at, end); }
+        if (kind == 1) { item = _pfj_inclusion(d, at, end); }
+        if (kind == 2) { item = _pfj_node(d, at, end); }
+        if (item == 0) { return 0; }
+        vec_push(out, item);
+        pos = end;
     }
-    return out;
+    return 0;
+}
+
+# 1 when the value at d[v] is null or an anchor as proof_to_json writes one.
+fn _pfj_anchor_reads(d, v, vend) {
+    if ((load8(d + v) & 0xFF) == 110) { return 1; }
+    var sp[64];
+    if (_json_members(d, v, vend, "merkle_root entry_count chain_head hash", 1, &sp) == 0) { return 0; }
+    var i = 0;
+    var box[16];
+    while (i < 4) {
+        var at = load64(&sp + i * 16);
+        var to = load64(&sp + i * 16 + 8);
+        if (at == 0) { return 0; }
+        if (i == 1) {
+            var count, ok = _json_count(d, at, to);
+            if (ok == 0) { return 0; }
+        } elif (_json_text(d, at, to, &box) == 0) {
+            return 0;
+        }
+        i += 1;
+    }
+    return 1;
 }
 
 fn proof_from_json(s) {
-    if (s == 0 || str_len(s) == 0) { return 0; }
-    var d = str_data(s);
-    var end = str_len(s);
+    if (s == 0) { return 0; }
+    var n = str_len(s);
+    var d = fl_alloc(n + 1);
+    memcpy(d, str_data(s), n);
+    var ip = _pfj_proof(d, n);
+    fl_free(d);
+    return ip;
+}
 
-    # Check for top-level "null"
-    var first = _pfj_skip_ws(d, 0, end);
-    if (first + 4 <= end) {
-        if ((load8(d + first) & 0xFF) == 110 &&
-          (load8(d + first + 1) & 0xFF) == 117 &&
-          (load8(d + first + 2) & 0xFF) == 108 &&
-          (load8(d + first + 3) & 0xFF) == 108) {
-            return 0;
-        }
-    }
-
-    # tree_head
-    var th_pos = _pfj_find_key_at(d, 0, end, "tree_head");
-    if (th_pos < 0) { return 0; }
-    var th_end = _pfj_skip_value(d, th_pos, end);
-    if (th_end < 0) { return 0; }
-    var sth = _pfj_parse_tree_head(d, th_pos, th_end);
+fn _pfj_proof(d, n) {
+    var sp[64];
+    var after = _json_members(d, 0, n, "tree_head entries inclusions anchor", 0, &sp);
+    if (after == 0 || _fsj_skip_ws(d, after, n) != n) { return 0; }
+    if (load64(&sp) == 0 || load64(&sp + 16) == 0) { return 0; }
+    var sth = _pfj_tree_head(d, load64(&sp), load64(&sp + 8));
     if (sth == 0) { return 0; }
-
-    # entries
-    var en_pos = _pfj_find_key_at(d, 0, end, "entries");
-    if (en_pos < 0) { return 0; }
-    var entries = _pfj_parse_array(d, en_pos, end, 0);
-
-    # inclusions
-    var in_pos = _pfj_find_key_at(d, 0, end, "inclusions");
-    var inclusions = vec_new();
-    if (in_pos >= 0) {
-        inclusions = _pfj_parse_array(d, in_pos, end, 1);
+    var entries = _pfj_list(d, load64(&sp + 16), load64(&sp + 24), 0);
+    if (entries == 0) { return 0; }
+    var inclusions = 0;
+    if (load64(&sp + 32) == 0) {
+        inclusions = vec_new();
+    } else {
+        inclusions = _pfj_list(d, load64(&sp + 32), load64(&sp + 40), 1);
+    }
+    if (inclusions == 0) { return 0; }
+    if (load64(&sp + 48) != 0) {
+        if (_pfj_anchor_reads(d, load64(&sp + 48), load64(&sp + 56)) == 0) { return 0; }
     }
 
     # anchor — intentionally not reconstructed (lossy format; see header
     # docs above). The iproof's anchor slot stays null.
-
     var ip = fl_alloc(48);
     iproof_set_tree_head(ip, sth);
     iproof_set_consistency(ip, 0);
@@ -656,7 +344,8 @@ fn proof_from_json(s) {
 
 fn proof_to_json(ip) {
     if (ip == 0) { return str_from("null"); }
-    var sb = str_builder_new();
+    # About what an entry and an inclusion of a small proof come to.
+    var sb = _sb_scratch_sized(vec_len(iproof_entries(ip)) * 512 + vec_len(iproof_inclusions(ip)) * 768);
     var sth = iproof_tree_head(ip);
     var entries = iproof_entries(ip);
     var inclusions = iproof_inclusions(ip);
@@ -664,11 +353,11 @@ fn proof_to_json(ip) {
 
     str_builder_add_cstr(sb, "{\n  \"tree_head\": {\n");
     str_builder_add_cstr(sb, "    \"root\": \"");
-    str_builder_add(sb, sth_root(sth));
+    _sb_json_escape(sb, sth_root(sth));
     str_builder_add_cstr(sb, "\",\n    \"tree_size\": ");
     str_builder_add_int(sb, sth_tree_size(sth));
     str_builder_add_cstr(sb, ",\n    \"timestamp\": \"");
-    str_builder_add(sb, sth_timestamp(sth));
+    _sb_json_escape(sb, sth_timestamp(sth));
     str_builder_add_cstr(sb, "\",\n    \"signature\": ");
     _sb_json_str_or_null(sb, sth_signature(sth));
     str_builder_add_cstr(sb, ",\n    \"verifying_key\": ");
@@ -708,5 +397,7 @@ fn proof_to_json(ip) {
         str_builder_add_cstr(sb, "\n}");
     }
 
-    return str_builder_build(sb);
+    var out = str_builder_build(sb);
+    _sb_scratch_free(sb);
+    return out;
 }

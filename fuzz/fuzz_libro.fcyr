@@ -323,6 +323,9 @@ fn fuzz_patrastore_streamed(iterations) {
     var i = 0;
     var junk_verified = 0;
     var al = arena_allocator(262144);
+    # Every cell its own bytes. Through 2.14.0 all ten were bound to one buffer, so a row
+    # was ten prefixes of the last cell drawn, or was refused for a NUL in it.
+    var cells = alloc(10 * 256);
     while (i < iterations) {
         sys_unlink(path);
         sys_unlink("/tmp/libro_fuzz_ps_stream.patra.wal");
@@ -331,14 +334,17 @@ fn fuzz_patrastore_streamed(iterations) {
         patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
         var db = _patrastore_db(ps);
         var rows = (load8(fuzz_bytes(1)) & 0x7) + 1;
+        # 2.15.0: a quarter of the stores get the order index over the random rows, and
+        # half of those have a number changed after it.
+        var order = load8(fuzz_bytes(1)) & 7;
         var r = 0;
         while (r < rows) {
             var st = patra_prepare(db, "INSERT INTO audit_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             var col = 0;
             while (col < 10) {
                 var cl = load8(fuzz_bytes(1)) & 0xFF;
-                if (cl > 255) { cl = 255; }
-                var cb = fuzz_bytes(cl);
+                var cb = cells + col * 256;
+                memcpy(cb, fuzz_bytes(cl), cl);
                 # Bound text stops at a NUL in patra's slot; make every byte count.
                 var k = 0;
                 while (k < cl) {
@@ -348,17 +354,47 @@ fn fuzz_patrastore_streamed(iterations) {
                 patra_bind_text(st, col, cb, cl);
                 col = col + 1;
             }
-            patra_exec_prepared(db, st);
+            if (patra_exec_prepared(db, st) != PATRA_OK) {
+                println("  FAIL: a random row was refused");
+                return 1;
+            }
             patra_finalize(st);
             r = r + 1;
         }
         patrastore_flush(ps);
+        if (order < 2) {
+            if (patrastore_create_order_index(ps) != PATRA_OK) {
+                println("  FAIL: random rows refuse the order index");
+                return 1;
+            }
+            if (patrastore_len(ps) != rows || patrastore_end(ps) != rows) {
+                println("  FAIL: the order index lost rows");
+                return 1;
+            }
+        }
+        if (order == 0) {
+            var up = patra_prepare(db, "UPDATE audit_entries SET seq = ? WHERE seq = ?");
+            patra_bind_int(up, 0, load8(fuzz_bytes(1)) & 0xF);
+            patra_bind_int(up, 1, (load8(fuzz_bytes(1)) & 0x7) + 1);
+            patra_exec_prepared(db, up);
+            patra_finalize(up);
+        }
         var v = patrastore_verify_streamed(ps);
         if (libro_is_error(v) == 0) {
             if (v > 0) { junk_verified = junk_verified + 1; }
         }
         _fuzz_each_n = 0;
-        patrastore_each(ps, &_fuzz_each_visit, 0);
+        var walked = patrastore_each(ps, &_fuzz_each_visit, 0);
+        # Every row, or an error; and an error only where a number was edited.
+        if (libro_is_error(walked) == 1) {
+            if (order != 0) {
+                println("  FAIL: a walk of random rows is an error");
+                return 1;
+            }
+        } elif (walked != rows || _fuzz_each_n != rows) {
+            println("  FAIL: a walk left rows out and did not say so");
+            return 1;
+        }
         # 2.14.0: the same cells copied into an arena, at any offset and limit.
         var off = (load8(fuzz_bytes(1)) & 0xF) - 4;
         var lim = (load8(fuzz_bytes(1)) & 0xF) - 4;

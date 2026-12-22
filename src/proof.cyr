@@ -114,6 +114,25 @@ struct iproof { tree_head; consistency; inclusions; entries; anchor; tree; }
 # ProofBuilder — fluent API for constructing proofs
 # ================================================================
 
+# ⚠ The bundle gets its own list of the entries. Through 2.14.0 it held the chain's, so
+# one more entry logged and the proof no longer matched the head it was signed under.
+fn _proof_new(sth, entries, tree) {
+    var own = vec_new();
+    var i = 0;
+    while (i < merkle_tree_leaf_count(tree)) {
+        vec_push(own, vec_get(entries, i));
+        i += 1;
+    }
+    var ip = fl_alloc(48);
+    store64(ip, sth);
+    store64(ip + 8, 0);
+    store64(ip + 16, vec_new());
+    store64(ip + 24, own);
+    store64(ip + 32, 0);
+    store64(ip + 40, tree);
+    return ip;
+}
+
 # Build unsigned proof from chain
 fn proof_build_unsigned(chain) {
     sakshi_info("proof: build unsigned", 21);
@@ -124,19 +143,14 @@ fn proof_build_unsigned(chain) {
     var root = merkle_tree_root(tree);
     var sth = sth_new(root, merkle_tree_leaf_count(tree), str_from(""), str_from(""), 0);
 
-    var ip = fl_alloc(48);
-    store64(ip, sth);
-    store64(ip + 8, 0);
-    store64(ip + 16, vec_new());
-    store64(ip + 24, entries);
-    store64(ip + 32, 0);
-    store64(ip + 40, tree);
-    return ip;
+    return _proof_new(sth, entries, tree);
 }
 
-# Build signed proof from chain
+# Build signed proof from chain. 0 for an empty chain, or when the key does not sign (there
+# is none, it was zeroized, or sigil failed): a bundle with no signature is not a signed one.
 fn proof_build_signed(chain, sk) {
     sakshi_info("proof: build signed", 19);
+    if (_signing_key_ready(sk) == 0) { return 0; }
     var entries = chain_entries(chain);
     var tree = merkle_build(entries);
     if (tree == 0) { return 0; }
@@ -149,38 +163,42 @@ fn proof_build_signed(chain, sk) {
     # 2.8.12 — fix the timestamp first, sign the WHOLE head, then construct.
     var ts = timestamp_rfc3339(get_epoch_secs());
     var sig = sign_tree_head(sk, tree_head_digest(root, tree_size, ts, alg));
+    if (sig == 0) { return 0; }
     var sth = sth_new_at(root, tree_size, ts, sig, vk_hex, alg);
 
-    var ip = fl_alloc(48);
-    store64(ip, sth);
-    store64(ip + 8, 0);
-    store64(ip + 16, vec_new());
-    store64(ip + 24, entries);
-    store64(ip + 32, 0);
-    store64(ip + 40, tree);
-    return ip;
+    return _proof_new(sth, entries, tree);
 }
 
-# Add consistency proof from old_size
+# Add consistency proof from old_size. Returns `ip`, or 0 when there is no such proof:
+# a size below 1, or more entries than the log has, which is what a truncated log looks
+# like. ⚠ A bundle without the proof still verifies: check for the 0, and on the other
+# side for pv_consistency_valid == 1, since -1 means the bundle carries none.
 fn proof_with_consistency(ip, old_size) {
-    var tree = load64(ip + 40);
-    var cp = merkle_consistency_proof(tree, old_size);
+    if (ip == 0) { return 0; }
+    var cp = merkle_consistency_proof(load64(ip + 40), old_size);
+    if (cp == 0) {
+        sakshi_error("proof: no consistency proof from that size", 42);
+        return 0;
+    }
     store64(ip + 8, cp);
     return ip;
 }
 
-# Add inclusion proof for entry at index
+# Add inclusion proof for entry at index. Returns `ip`, or 0 when there is no such entry.
 fn proof_with_inclusion(ip, index) {
-    var tree = load64(ip + 40);
-    var mp = merkle_inclusion_proof(tree, index);
-    if (mp != 0) {
-        vec_push(load64(ip + 16), mp);
+    if (ip == 0) { return 0; }
+    var mp = merkle_inclusion_proof(load64(ip + 40), index);
+    if (mp == 0) {
+        sakshi_error("proof: no entry at that index", 29);
+        return 0;
     }
+    vec_push(load64(ip + 16), mp);
     return ip;
 }
 
 # Add all inclusion proofs
 fn proof_with_all_inclusions(ip) {
+    if (ip == 0) { return 0; }
     var tree = load64(ip + 40);
     var lc = merkle_tree_leaf_count(tree);
     var i = 0;
@@ -193,6 +211,7 @@ fn proof_with_all_inclusions(ip) {
 
 # Attach anchor
 fn proof_with_anchor(ip, anchor) {
+    if (ip == 0) { return 0; }
     store64(ip + 32, anchor);
     return ip;
 }
@@ -201,31 +220,57 @@ fn proof_with_anchor(ip, anchor) {
 # Verify unsigned proof
 # ================================================================
 
+# ⚠ The log must start in the bundle, here and in proof_verify_signed: a first entry that
+# links to another one fails, as pv_entries_valid 0. A chain that has rotated, or been
+# trimmed by a policy, is in that state. For one, say what it has to continue from, with
+# proof_verify_unsigned_from or proof_verify_signed_from (2.15.0; there was no way to
+# verify a proof of such a chain).
 fn proof_verify_unsigned(ip) {
-    return _proof_verify_common(ip, 1);
+    return _proof_verify_common(ip, 1, libro_empty_str());
 }
 
 # Verify signed proof
-fn proof_verify_signed(ip, vk) {
+fn proof_verify_signed(ip, vk) { return proof_verify_signed_from(ip, vk, libro_empty_str()); }
+
+# As the two above, for a bundle whose first entry must link to `prev`: the hash of the
+# last entry of the bundle or archive before it, which the caller has kept. ⚠ Passing
+# proof_continues_from(ip) accepts any start, and a holder of the key can leave the oldest
+# entries out of a bundle: only for a reader who then looks at that value.
+fn proof_verify_unsigned_from(ip, prev) { return _proof_verify_common(ip, 1, prev); }
+
+fn proof_verify_signed_from(ip, vk, prev) {
+    if (ip == 0) { return pv_new(); }
     var sth = load64(ip);
     # 2.8.12 — verify against the digest of the WHOLE head, not the bare root.
     # See tree_head_digest for what changed and why.
     var th_valid = verify_tree_head(vk, sth_digest(sth), sth_signature(sth));
-    return _proof_verify_common(ip, th_valid);
+    return _proof_verify_common(ip, th_valid, prev);
+}
+
+# What the bundle's first entry links to: empty when the log starts there, else the hash
+# of the entry before it, which the chain had rotated away or archived when the bundle
+# was built. The head covers it, being inside the first entry's hash. 0 for no bundle.
+# 2.15.0.
+fn proof_continues_from(ip) {
+    if (ip == 0) { return 0; }
+    var entries = load64(ip + 24);
+    if (vec_len(entries) == 0) { return libro_empty_str(); }
+    return entry_prev_hash(vec_get(entries, 0));
 }
 
 # Common verification logic
-fn _proof_verify_common(ip, tree_head_valid) {
+fn _proof_verify_common(ip, tree_head_valid, prev) {
     var pv = pv_new();
+    if (ip == 0) { return pv; }
     store64(pv, tree_head_valid);
 
     var entries = load64(ip + 24);
     var sth = load64(ip);
 
-    # Verify entry chain integrity
-    var err = verify_chain(entries, 0);
-    if (err == 0) {
-        store64(pv + 8, 1);
+    # Verify entry chain integrity. ⚠ verify_chain_from takes 0 for "do not look at the
+    # first link", so no `prev` must not reach it.
+    if (prev != 0) {
+        if (verify_chain_from(entries, 0, prev) == 0) { store64(pv + 8, 1); }
     }
 
     # Rebuild tree and check root matches
@@ -247,6 +292,10 @@ fn _proof_verify_common(ip, tree_head_valid) {
     # that root to sth_root, so a bundle could carry inclusion proofs for a
     # completely different tree and still report inclusions_valid = 1. The
     # proof was verifying itself.
+    #
+    # 2.15.0 — AND the entry it names, at the index it names. The bundle holds the
+    # entries, so both are known; only the root was checked, and an index of 1000000 or
+    # the root presented as a leaf passed.
     var sth_root_expected = sth_root(sth);
     var inclusions = load64(ip + 16);
     var all_inc_valid = 1;
@@ -254,7 +303,11 @@ fn _proof_verify_common(ip, tree_head_valid) {
     var i = 0;
     while (i < ni) {
         var mp = vec_get(inclusions, i);
-        if (merkle_verify_proof_against(mp, sth_root_expected) == 0) {
+        var at = merkle_proof_index(mp);
+        if (at < 0 || at >= vec_len(entries)) {
+            all_inc_valid = 0;
+        } elif (merkle_verify_inclusion_at(mp, sth_root_expected, sth_tree_size(sth), at,
+            entry_hash(vec_get(entries, at))) == 0) {
             all_inc_valid = 0;
         }
         i += 1;
@@ -264,10 +317,13 @@ fn _proof_verify_common(ip, tree_head_valid) {
     # Verify consistency proof if present — AGAINST THE SIGNED HEAD'S ROOT.
     # 2.8.12: this called merkle_verify_consistency(cp), which checks the
     # proof against the roots carried inside itself. See
-    # merkle_verify_consistency_against.
+    # merkle_verify_consistency_against. 2.15.0: and the sizes and the old root, which
+    # the entries in the bundle give, so "append-only since entry 1000000" does not pass.
     var cp = load64(ip + 8);
     if (cp != 0) {
-        store64(pv + 32, merkle_verify_consistency_against(cp, sth_root_expected));
+        var old = consistency_old_size(cp);
+        store64(pv + 32, merkle_verify_consistency_between(cp, old, merkle_canonical_root(rebuilt, old),
+            sth_tree_size(sth), sth_root_expected));
     }
 
     # Verify anchor if present — AND that it anchors THIS tree.
@@ -289,6 +345,13 @@ fn _proof_verify_common(ip, tree_head_valid) {
             if (anchor_entry_count(anchor) != sth_tree_size(sth)) {
                 sakshi_error("proof: anchor entry count disagrees with the head", 49);
                 a_ok = 0;
+            }
+            var n = vec_len(entries);
+            if (n > 0) {
+                if (constant_time_eq_str(anchor_chain_head(anchor), entry_hash(vec_get(entries, n - 1))) == 0) {
+                    sakshi_error("proof: anchor names another chain head", 38);
+                    a_ok = 0;
+                }
             }
         }
         store64(pv + 40, a_ok);

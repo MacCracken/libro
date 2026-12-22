@@ -87,7 +87,7 @@ CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_t
 rm -rf lib && cyrius lib sync --full && cyrius deps
 ```
 
-Expect `1225 passed, 0 failed` from `./build/libro_tpm` (1213 from the
+Expect `1748 passed, 0 failed` from `./build/libro_tpm` (1736 from the
 default build).
 
 ⚠ **The TPM code is sigil 3.13.15, behind the 3.14.9 the rest of libro uses.**
@@ -215,8 +215,8 @@ policy and discarding the old sealed files.
 
 libro's CI runs both builds:
 
-- **Default build**: 1213 assertions pass, no TPM surface resolved or linked.
-- **`-D LIBRO_TPM` build**: 1225 assertions pass, exercises the API
+- **Default build**: 1736 assertions pass, no TPM surface resolved or linked.
+- **`-D LIBRO_TPM` build**: 1748 assertions pass, exercises the API
   surface on hosts without tpm2-tools. The hardware-roundtrip test
   is best-effort: it logs a skip if the host can't actually seal,
   otherwise it pins the full success path.
@@ -230,7 +230,7 @@ shipped CI workflow only covers the API-correctness contract.
 Open work on TPM anchors (a re-seal API, PCR baseline integration,
 sealed-anchor JSON serialization, key rotation and sealed-file
 cleanup, a real-TPM CI runner) is tracked in the
-[roadmap](../development/roadmap.md) under **2.17.0 — TPM anchors**.
+[roadmap](../development/roadmap.md) under **2.18.0 — TPM anchors**.
 Two present limitations not covered above:
 
 - **A `tpm_anchor` does not serialize.** `sealed_ctx` is an opaque

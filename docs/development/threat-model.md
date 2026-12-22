@@ -1,6 +1,6 @@
 # Libro Threat Model
 
-**Last updated:** 2026-12-21 (libro 2.14.0)
+**Last updated:** 2026-12-21 (libro 2.15.0)
 **Status:** Living document — updated on material change to trust
 boundaries or defended classes.
 
@@ -81,8 +81,8 @@ rowhammer; the future federated / multi-node deployment modes.
   filesystem; patra's SQL layer handles parameter escaping, libro's
   `_ps_*` helpers wrap values before insertion.
 - **libro → kernel (kernel_audit on AGNOS):** kernel is trusted.
-  `/proc/agnos/audit` is a read-only-to-libro sink; compromise of
-  the kernel is out of scope.
+  libro writes to `/proc/agnos/audit` (`log_syscall`) and reads
+  nothing from it; compromise of the kernel is out of scope.
 
 ## Assets
 
@@ -113,14 +113,23 @@ passed.) Altering any field invalidates `hash`.
 `prev_hash` links to the previous entry's `hash`, so a tampered
 entry also breaks the link from *its successor*. `verify_chain`
 detects both in a single pass. The length-prefixed hashing
-(`hash_field`) prevents second-preimage via field-boundary shifting.
+(`hash_field`) prevents second-preimage via field-boundary shifting,
+with one exception that T15 covers.
+
+**What is stored is what is hashed** (2.15.0). The readers turned some
+different texts into one value before it was hashed, so those edits
+verified: any severity starting with the same letter (`Cosmetic` for
+`Critical`), text after an id, an emptied algorithm, bytes after a JSONL
+record's closing brace, a key libro does not know, a key given twice.
+Each now fails, in both stores, chain snapshots and proof documents.
 
 Two load-and-verify holes are closed. Since 2.8.12 `verify_chain` with
 `base_index` 0 requires the first entry to be a genesis (empty
 `prev_hash`), so entries deleted from the *front* of a log are
 detected by the store load-and-verify paths and the proof-bundle
 verifier; a segment that legitimately starts mid-chain passes its
-expected first link to `verify_chain_from`. Since 2.8.11 a missing or
+expected first link to `verify_chain_from`, or, for a proof bundle,
+to `proof_verify_signed_from` (2.15.0). Since 2.8.11 a missing or
 unreadable log yields an error object (`libro_is_error`,
 `filestore_load_all_or_err`) instead of an empty vec that verified
 clean. Findings: `docs/audit/2026-08-22-audit.md` (2, 6) and
@@ -189,7 +198,7 @@ canonicalizer quoted every JSON value as a string, making
 `{"n": 42}` and `{"n": "42"}` hash identically. The 2.0 nested /
 scalar-aware canonicalizer emits types faithfully. Consumers
 relying on value-type distinctness in `details` need 2.0 or later.
-Two later classes in the same family are covered separately: T15
+Later classes in the same family are covered separately: T15
 (canonical-form collisions in `details`, 2.8.11 / 2.8.12) and T16
 (Merkle second-preimage and proof binding, 2.8.11 / 2.8.12).
 
@@ -219,9 +228,14 @@ file, or truncated input to crash or hang the parser / verifier.
   of random cells through `patrastore_verify_streamed` and
   `patrastore_each`), and since 2.12.0 `ts_response` (damaged RFC 3161
   responses, which must never attest another hash).
-- `filestore_verify_streamed` uses a bounded 64KB buffer per chunk
-  — unbounded-memory DoS is not possible.
-- Lines > 64KB return an explicit error rather than continuing.
+- `filestore_verify_streamed` uses one buffer and gives it back
+  (2.15.0; it left the buffer and a copy of every record on a heap that
+  never frees). It starts at 64 KB and doubles for a longer record: a
+  line over 64 KB used to be an error, so one honest entry with long
+  `details` made its whole log unverifiable that way.
+- A JSONL record's keys are checked against libro's ten names, so a
+  record of 60,000 keys costs milliseconds, not minutes (2.15.0).
+- A line of 16 MB returns an explicit error rather than continuing.
 - A record that does not parse ends the verify with a
   `LIBRO_ERR_JSON` error naming it (2.11.3); it used to be skipped,
   which is the T1 gap below.
@@ -282,7 +296,7 @@ swap them. libro does not defend against pre-zeroize memory reads.
 Consumers wanting hardware-backed key sealing can run libro behind
 TPM-backed PCR policy gates (2.5.0 `tpm_anchor` covers anchor
 sealing; per-key TPM sealing is not implemented, and is tracked
-under roadmap 2.17.0). See [`docs/guides/tpm-anchors.md`](../guides/tpm-anchors.md)
+under roadmap 2.18.0). See [`docs/guides/tpm-anchors.md`](../guides/tpm-anchors.md)
 for the trust model.
 
 ### T7 — Side-channel leakage (OUT OF SCOPE for 2.x)
@@ -307,7 +321,8 @@ TPM-sealed anchor (`-D LIBRO_TPM`) — though the seal protects
 a consumer that has seen a newer state.
 
 **Mitigation:** libro exposes `chain_head_hash(c)` for consumer-
-side head-tracking, `IntegrityProof` bundles with STH for
+side head-tracking (it answered 0 after a rotation that left no live
+entries, and an anchor made then bound to nothing; fixed in 2.15.0), `IntegrityProof` bundles with STH for
 third-party verification, and `WitnessAnchor` / `WitnessReceipt`
 for external anchoring (e.g., publish chain-head hashes to a
 tamper-evident public log or a sibling signed chain). libro does
@@ -350,17 +365,28 @@ CREATE TABLE / CREATE INDEX DDL, from fixed identifiers.
 **Residual:** A bug in patra's parameter-binding could bypass.
 patra has its own fuzz harnesses (SQL among them) and test suite;
 libro pins a specific patra tag (`[deps.patra] tag` in
-`cyrius.cyml`, 1.17.3 at libro 2.11.4) so an upstream regression is
+`cyrius.cyml`, 1.17.3 at libro 2.15.0) so an upstream regression is
 detectable.
 
-### T11 — Concurrent-access corruption (MITIGATED for FileStore)
+### T11 — Concurrent-access corruption (MITIGATED)
 
 **Attack:** Two processes writing the same FileStore interleave
 entries, producing corrupt JSONL.
 
+**PatraStore:** processes serialize on patra's file lock, and since
+2.15.0 threads that share one handle on libro's own. patra takes no lock
+for a read on a handle another thread writes, so a dashboard thread
+that counted entries during an append lost some of them, and in 1 round
+of 6 the file. A transaction belongs to the handle, so a rollback also
+undoes what another thread appended meanwhile.
+
 **Mitigation:** FileStore acquires an advisory `flock` (exclusive
 on append, shared on load) via `file_lock_exclusive` /
 `file_lock_shared`. Processes honoring advisory locks serialize.
+
+A log shared by two threads is safe too: until 2.15.0 the readers used
+one process-wide buffer, and a tampered log verified clean 17 times in
+400 while another thread verified a good one.
 
 **Residual:** Advisory locks are cooperative. A process that
 doesn't acquire the lock can still corrupt. Mandatory-lock
@@ -368,14 +394,20 @@ semantics are platform-dependent and not relied on. PatraStore
 multi-writer coordination is delegated to patra's own locking
 (patra uses SQLite-style file locking).
 
-### T12 — Kernel-audit source spoofing (OUT OF SCOPE)
+### T12 — Kernel-audit sink (MITIGATED for what libro sends)
 
-**Attack:** Attacker compromises `/proc/agnos/audit` to inject or
-alter events read by `kernel_audit_read`.
+**Attack:** Text in an event's `action` or `data` forges a second
+record in the kernel's audit log, or a record that was refused is
+reported as logged.
 
-**Mitigation:** Kernel is in the trusted computing base. If an
-attacker can write to kernel `/proc`, libro cannot defend against
-anything.
+**Mitigation:** `log_syscall` writes one line per event, with both
+fields percent-encoded, so neither can hold a space or a newline. Since
+2.15.0 it returns an error object when the sink did not take the whole
+line; it used to ignore the write's answer. libro reads nothing from
+the sink.
+
+**Residual:** The kernel is in the trusted computing base. What it does
+with the line is out of scope.
 
 ### T13 — Quantum cryptanalysis of Ed25519 (MITIGATED, opt-in)
 
@@ -443,6 +475,16 @@ record.
   takes a `0x00`-tagged, length-prefixed hash of the raw bytes,
   distinct from every canonical emission and injective among
   malformed inputs.
+- **A number in `details` cannot borrow the next field's bytes** (2.15.0).
+  `details` goes into the preimage as canonical JSON with no length in
+  front, and a number does not say where it ends: `100` followed by an
+  agent id of a chosen length hashed as `1000` with another agent id and
+  other bytes in `prev_hash` or `hash_algorithm`. A producer who chose
+  an entry's agent id could later change its amount, under the original
+  signature. `entry_verify` now requires the algorithm to be `sha256`
+  and `prev_hash` to be empty or a 64-character link. Those fix where
+  the last two fields start, counted from the end, and then no two
+  splits of the rest are possible. No digest changed.
 - **One logical value, one digest** (2.8.12). Strings are decoded
   and re-emitted with minimal escaping, with object keys sorted by
   their decoded form; numbers are emitted as an exact plain decimal
@@ -463,7 +505,8 @@ record.
 the shortest round trip. They agree on every short decimal
 expansion, not on every value (`1e100`, for one), so a consumer re-deriving a
 digest with a JCS library can disagree; changing either form is a
-preimage change (roadmap 2.18.0). Chains, proofs and anchors written
+preimage change (roadmap 2.19.0). Two spellings of one number can also
+disagree when one of them has over 1,024 digits, zeros included. Chains, proofs and anchors written
 before 2.8.12 do not verify, and there is no migration path: the old
 preimage was unsound, so consumers re-export and re-anchor. Findings:
 `docs/audit/2026-08-22-audit.md` (1, 11, 25) and
@@ -491,7 +534,10 @@ when a signed head was attested.
   checks inclusion with `merkle_verify_proof_against` (2.8.11),
   consistency with `merkle_verify_consistency_against`, and an
   anchor's `merkle_root` and `entry_count` against the head (2.8.12).
-  Each used to be checked only against itself.
+  Each used to be checked only against itself. Since 2.15.0 an
+  inclusion must also name the entry at its own index, a consistency
+  proof must start from the root those entries had at its old size, and
+  an anchor in a bundle must name the bundle's last entry as chain head.
   `merkle_verify_inclusion(mp, root, entry_hash)` (2.8.12) also binds
   the leaf to a specific entry.
 - **The tree-head signature covers the whole head** (2.8.12): it is
@@ -500,7 +546,12 @@ when a signed head was attested.
   `timestamp` was unauthenticated. The embedded `verifying_key` is
   excluded on purpose: the verifier supplies its own trusted key.
 
-**Residual:** `merkle_verify_proof` and `merkle_verify_consistency`
+**Residual:** The anchor in a proof *document* (`proof_to_json`) is not
+checked by anything: the document does not carry what its hash is over.
+`proof_from_json` requires its four fields and drops it, and the bundle
+reads as having none. Take an anchor from where it was published.
+
+`merkle_verify_proof` and `merkle_verify_consistency`
 remain public and check a proof only against itself. Consumer code
 that verifies proofs outside `proof_verify_signed` /
 `proof_verify_unsigned` must use the `_against` /
@@ -571,7 +622,7 @@ See `ts_attestation_new`'s scope comment in `src/timestamping.cyr`,
 | Consumer rollback discipline       | Consumer            | Integration guidance      |
 | Anchor tampering                   | Mitigated, hardware-sealed opt-in (2.5.0) | TPM anchor |
 | Unknown parser bug in import paths | Fuzz-covered        | Ongoing fuzz sweep        |
-| Canonical-form / Merkle preimage   | Mitigated (2.8.11 / 2.8.12) | ADR 0007; preimage version discriminator tracked under roadmap 2.18.0 |
+| Canonical-form / Merkle preimage   | Mitigated (2.8.11 / 2.8.12 / 2.15.0) | ADR 0007; preimage version discriminator tracked under roadmap 2.19.0 |
 | Proof binding in consumer code     | Consumer            | `_against` / `merkle_verify_inclusion` verifiers |
 | RFC 3161 token authenticity        | Bound to hash and nonce (2.12.0); signature verified with `-D LIBRO_TSA` (2.13.0) | Revocation: consumer |
 
@@ -666,3 +717,9 @@ the truncated request nonce it exposed.
 what it leaves; the sigil TSA pin added to the supply chain.
 
 2.14.0 (2026-12-21): T5 records that hashing keeps no memory.
+
+2.15.0 (2026-12-21): from the P(-1) audit
+(`docs/audit/2026-12-21-audit.md`): T1 what the readers now refuse, T5
+the streamed verify's buffer, T11 threads, T12 rewritten (libro writes to
+the kernel sink and reads nothing), T15 the number that borrowed a digit
+from the next field, T16 what a bundle's evidence is held against.

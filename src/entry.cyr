@@ -38,6 +38,28 @@ fn severity_len(sev) {
     return 7;
 }
 
+# 1 for the six levels above. Anything else hashes as "Unknown", so two different ones
+# hash the same: entry_verify refuses them, and so do the stores (2.15.0).
+fn severity_is_valid(sev) {
+    if (sev < SEV_DEBUG || sev > SEV_SECURITY) { return 0; }
+    return 1;
+}
+
+# The level a stored name stands for, or -1 for text libro does not write. ⚠ The whole
+# name, in this case: through 2.14.0 only the first letter was read and the rest was
+# Info, so "Critical" could be edited to "Cosmetic" in a store that still verified.
+fn _parse_severity(s) {
+    if (s == 0) { return 0 - 1; }
+    var sev = SEV_DEBUG;
+    while (sev <= SEV_SECURITY) {
+        if (str_len(s) == severity_len(sev)) {
+            if (memeq(str_data(s), severity_as_str(sev), severity_len(sev)) == 1) { return sev; }
+        }
+        sev += 1;
+    }
+    return 0 - 1;
+}
+
 fn severity_at_or_above(sev, threshold) {
     if (sev >= threshold) { return 1; }
     return 0;
@@ -238,27 +260,26 @@ fn _fmt_04d(buf, n) {
     return 0;
 }
 
-# Civil date from days since epoch (Hinnant algorithm)
-# Returns year in _cd_y, month in _cd_m, day in _cd_d
-var _cd_y = 0;
-var _cd_m = 0;
-var _cd_d = 0;
-
+# Civil date from days since epoch (Hinnant's algorithm): (year, month, day).
+#
+# ⚠ 1460 and 146096, not 1461 and 146097: the divisors are one less than the length of a
+# 4-year and a 400-year cycle, so the cycle's last day, 29 February, stays in it. Through
+# 2.14.0 libro had the lengths, and stamped every entry of a leap day "YYYY-03-00".
+# ⚠ Returned, not left in globals: two threads creating entries read each other's date.
 fn civil_from_days(days) {
     var z = days + 719468;
     var era = z / 146097;
     if (z < 0) { era = (z - 146096) / 146097; }
     var doe = z - era * 146097;
-    var yoe = (doe - doe / 1461 + doe / 36524 - doe / 146097) / 365;
+    var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     var y = yoe + era * 400;
     var doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     var mp = (5 * doy + 2) / 153;
-    _cd_d = doy - (153 * mp + 2) / 5 + 1;
-    _cd_m = mp + 3;
-    if (mp >= 10) { _cd_m = mp - 9; }
-    _cd_y = y;
-    if (_cd_m <= 2) { _cd_y = y + 1; }
-    return 0;
+    var d = doy - (153 * mp + 2) / 5 + 1;
+    var m = mp + 3;
+    if (mp >= 10) { m = mp - 9; }
+    if (m <= 2) { y += 1; }
+    return (y, m, d);
 }
 
 # ⚠ ONE FORMATTER, OPTIONAL CALLER STORAGE. 2.10.0 — kybernet audit MEDIUM-10.
@@ -284,7 +305,7 @@ fn _ts_rfc3339_x(epoch_secs, out_buf, out_box) {
         days = days - 1;
     }
 
-    civil_from_days(days);
+    var year, month, day = civil_from_days(days);
 
     var hour = time_of_day / 3600;
     var minute = (time_of_day - hour * 3600) / 60;
@@ -293,11 +314,11 @@ fn _ts_rfc3339_x(epoch_secs, out_buf, out_box) {
     # Format: "YYYY-MM-DDTHH:MM:SSZ" = 20 chars
     var buf = out_buf;
     if (buf == 0) { buf = alloc(21); }
-    _fmt_04d(buf, _cd_y);
+    _fmt_04d(buf, year);
     store8(buf + 4, 45);
-    _fmt_02d(buf + 5, _cd_m);
+    _fmt_02d(buf + 5, month);
     store8(buf + 7, 45);
-    _fmt_02d(buf + 8, _cd_d);
+    _fmt_02d(buf + 8, day);
     store8(buf + 10, 84);
     _fmt_02d(buf + 11, hour);
     store8(buf + 13, 58);
@@ -425,30 +446,37 @@ fn _js_escape(data, pos, slen, out) {
 # or (0, 0) if malformed.
 fn json_str_decode(data, pos, slen) {
     if (pos >= slen || (load8(data + pos) & 0xFF) != 34) { return (0, 0); }
-    pos += 1;
     # Size to THIS string's span: one scan to the closing quote. The decoded
     # form is never longer than the encoded form.
-    var scan = pos;
+    var scan = pos + 1;
     var span = 0 - 1;
     while (scan < slen && span < 0) {
         var sc = load8(data + scan) & 0xFF;
         if (sc == 92) { scan += 2; }
-        elif (sc == 34) { span = scan - pos; }
+        elif (sc == 34) { span = scan - pos - 1; }
         else { scan += 1; }
     }
     if (span < 0) { return (0, 0); }
     var out = alloc(span + 1);
+    var n, after = _json_str_into(data, pos, slen, out);
+    if (n < 0) { return (0, 0); }
+    store8(out + n, 0);
+    return (str_new(out, n), after);
+}
+
+# The same into `out`: (bytes written, position after the closing quote), or (-1, 0) if
+# malformed. `out` may be the string's own bytes, data + pos + 1: what is written never
+# passes what has been read. No NUL is written.
+fn _json_str_into(data, pos, slen, out) {
+    pos += 1;
     var oi = 0;
     var ch[4];
     while (pos < slen) {
         var c = load8(data + pos) & 0xFF;
-        if (c == 34) {
-            store8(out + oi, 0);
-            return (str_new(out, oi), pos + 1);
-        }
+        if (c == 34) { return (oi, pos + 1); }
         if (c == 92) {
             var cn, after = _js_escape(data, pos, slen, &ch);
-            if (cn == 0) { return (0, 0); }
+            if (cn == 0) { return (0 - 1, 0); }
             memcpy(out + oi, &ch, cn);
             oi += cn;
             pos = after;
@@ -458,7 +486,7 @@ fn json_str_decode(data, pos, slen) {
             pos += 1;
         }
     }
-    return (0, 0);
+    return (0 - 1, 0);
 }
 
 # Feed one decoded byte below 0x80 to `hasher` in RFC 8785 §3.2.2.2 minimal
@@ -555,9 +583,11 @@ fn _cjh_emit_string(hasher, data, pos, slen) {
 # The deviation is deliberate and recorded in ADR 0007.
 #
 # Values too extreme to expand are REJECTED by the validator (see
-# CJN_MAX_DIGITS) and take the raw fallback, which is injective — so the
-# normal form is always bounded and there is no cliff where two spellings of
-# one value straddle a cap.
+# CJN_MAX_DIGITS) and take the raw fallback, which is injective, so the normal
+# form is always bounded. ⚠ The cap counts the digits as written, before zeros
+# are dropped, so two spellings of one value can fall on either side of it: 1
+# and 1.000 with 1,024 zeros, 0 and 0e1024. Those hash differently. That is a
+# false mismatch, never a collision, and changing it is a preimage change.
 var CJN_MAX_DIGITS = 1024;
 
 # Parse a number's source text into (negative, digit count, decimal exponent),
@@ -916,7 +946,7 @@ fn _cjv_value(data, pos, slen, depth) {
     # unbounded (1e100000). Rejecting here rather than truncating in the
     # emitter is what keeps the canonical form total: everything the validator
     # accepts has a bounded normal form, and everything it rejects takes the
-    # injective raw fallback. No cliff where two spellings straddle a cap.
+    # injective raw fallback.
     if (_cjn_in_range(data, pos, nend) == 0) { return 0 - 1; }
     return nend;
 }
@@ -1396,6 +1426,7 @@ fn entry_new(severity, source, action, details, prev_hash) {
 # must still verify, and an ordinary append after N scratch appends must record
 # the last scratch head as its predecessor.
 fn entry_refill_into(e, scratch, severity, source, action, details, prev_hash) {
+    if (prev_hash == 0) { prev_hash = libro_empty_str(); }
     uuid_v4(e);
     # Timestamp into the tail of the same scratch block: {…| ts_buf[24] | ts box}
     store64(e + 16, timestamp_rfc3339_into(get_epoch_secs(), scratch + 120, scratch + 144));
@@ -1416,6 +1447,7 @@ fn entry_refill_into(e, scratch, severity, source, action, details, prev_hash) {
 }
 
 fn entry_refill(e, severity, source, action, details, prev_hash) {
+    if (prev_hash == 0) { prev_hash = libro_empty_str(); }
     # Generate UUID v4 (writes 16 bytes at e+0)
     uuid_v4(e);
 
@@ -1461,6 +1493,11 @@ fn entry_refill(e, severity, source, action, details, prev_hash) {
 fn entry_in_size(plen) { return 280 + ((plen + 8) & (0 - 8)); }
 
 fn entry_new_in(blk, severity, source, action, details, prev_hash) {
+    return _entry_new_in_x(blk, severity, source, action, details, prev_hash, 0);
+}
+
+# `agent_id`, 0 for none, is set before the hash is taken. Borrowed, as `source` is.
+fn _entry_new_in_x(blk, severity, source, action, details, prev_hash, agent_id) {
     var e = blk;
     var pdata = "";
     var plen = 0;
@@ -1474,7 +1511,7 @@ fn entry_new_in(blk, severity, source, action, details, prev_hash) {
     store64(e + 32, source);
     store64(e + 40, action);
     store64(e + 48, details);
-    store64(e + 56, 0);
+    store64(e + 56, agent_id);
     memcpy(blk + 280, pdata, plen);
     store8(blk + 280 + plen, 0);
     store64(e + 64, _str_box_into(blk + 264, blk + 280, plen));
@@ -1485,28 +1522,33 @@ fn entry_new_in(blk, severity, source, action, details, prev_hash) {
     return e;
 }
 
-# A copy of entry `from` in one block from Allocator `a`: the struct, and every string
-# it holds, `source`, `action`, `details` and agent id included. Nothing in the copy
-# points outside the block, so it lives exactly as long as the block does. `a` 0 is
-# the global heap. Returns 0 when `a` refuses the block. 2.14.0.
-#
-# ⚠ Never `entry_free` the copy: release it with `a`.
-fn entry_clone_a(a, from) {
-    if (from == 0) { return 0; }
-    if (a == 0) { a = default_alloc(); }
-    # Eight string fields: +16, then +32 to +80. A box and a NUL for each.
-    var need = 88 + 8 * 17;
+# A copy of the entry `r` a reader built over its own buffer: its struct from the
+# freelist, for entry_free, and its strings, in one block, from the global heap. What
+# every load returns.
+fn _entry_keep(r) {
+    var e = fl_alloc(88);
+    memcpy(e, r, 88);
+    _entry_own_text(e, alloc(_entry_text_size(r)));
+    return e;
+}
+
+# What the eight string fields of `e` need in one block: +16, then +32 to +80, a box and
+# a NUL for each.
+fn _entry_text_size(e) {
+    var need = 8 * 17;
     var f = 16;
     while (f <= 80) {
-        need += _entry_str_len(from, f);
+        need += _entry_str_len(e, f);
         f = _entry_next_str(f);
     }
-    var e = alloc_via(a, need);
-    if (e == 0) { return 0; }
-    memcpy(e, from, 88);
-    var box = e + 88;
-    var text = e + 88 + 8 * 16;
-    f = 16;
+    return need;
+}
+
+# Copy the strings of `e` into `block`, of that size, and point `e` at the copies.
+fn _entry_own_text(e, block) {
+    var box = block;
+    var text = block + 8 * 16;
+    var f = 16;
     while (f <= 80) {
         var v = load64(e + f);
         if (v != 0) {
@@ -1522,6 +1564,21 @@ fn entry_clone_a(a, from) {
     return e;
 }
 
+# A copy of entry `from` in one block from Allocator `a`: the struct, and every string
+# it holds, `source`, `action`, `details` and agent id included. Nothing in the copy
+# points outside the block, so it lives exactly as long as the block does. `a` 0 is
+# the global heap. Returns 0 when `a` refuses the block. 2.14.0.
+#
+# ⚠ Never `entry_free` the copy: release it with `a`.
+fn entry_clone_a(a, from) {
+    if (from == 0) { return 0; }
+    if (a == 0) { a = default_alloc(); }
+    var e = alloc_via(a, 88 + _entry_text_size(from));
+    if (e == 0) { return 0; }
+    memcpy(e, from, 88);
+    return _entry_own_text(e, e + 88);
+}
+
 # The string fields of an entry in layout order: +24 is the severity, a number.
 fn _entry_next_str(f) {
     if (f == 16) { return 32; }
@@ -1534,6 +1591,8 @@ fn _entry_str_len(e, f) {
     return str_len(v);
 }
 
+# ⚠ This gives `e` a new hash. Not for an entry a streaming chain has appended: see
+# chain_append_with_agent_a.
 fn entry_with_agent(e, agent_id) {
     store64(e + 56, agent_id);
     var hash = entry_compute_hash(e);
@@ -1542,7 +1601,18 @@ fn entry_with_agent(e, agent_id) {
 }
 
 # Validated entry construction — checks field lengths
+#
+# 2.15.0: text that is not UTF-8 is refused too, as LIBRO_ERR_FIELD_INVALID naming the field.
+# JSON cannot carry such a byte (RFC 8259, 8.1): one in an action makes that line of the
+# log, a snapshot or a proof unreadable to every other parser, and so a whole file opened
+# as text. entry_new and chain_append do not look.
 fn entry_new_validated(severity, source, action, details, prev_hash) {
+    if (severity_is_valid(severity) == 0) {
+        return error_field_invalid("severity", "no such severity");
+    }
+    if (source == 0) { return error_field_invalid("source", "field missing"); }
+    if (action == 0) { return error_field_invalid("action", "field missing"); }
+    if (details == 0) { details = libro_empty_str(); }
     if (str_len(source) > MAX_SOURCE_LEN) {
         return error_field("source", str_len(source), MAX_SOURCE_LEN);
     }
@@ -1552,7 +1622,51 @@ fn entry_new_validated(severity, source, action, details, prev_hash) {
     if (str_len(details) > MAX_DETAILS_SIZE) {
         return error_field("details", str_len(details), MAX_DETAILS_SIZE);
     }
+    if (_is_utf8(source) == 0) { return error_field_invalid("source", "field is not UTF-8"); }
+    if (_is_utf8(action) == 0) { return error_field_invalid("action", "field is not UTF-8"); }
+    if (_is_utf8(details) == 0) { return error_field_invalid("details", "field is not UTF-8"); }
+    if (_is_link(prev_hash) == 0) { return error_field_invalid("prev_hash", "neither empty nor a hash"); }
     return entry_new(severity, source, action, details, prev_hash);
+}
+
+# The length of the UTF-8 character at d[i], or 0 where there is none: a stray or missing
+# continuation byte, an overlong form, a surrogate, or past U+10FFFF (RFC 3629, 4).
+fn _utf8_at(d, i, n) {
+    var c = load8(d + i) & 0xFF;
+    if (c < 128) { return 1; }
+    var len = 0;
+    var lo = 128;
+    var hi = 191;
+    if (c >= 194 && c <= 223) { len = 2; }
+    elif (c >= 224 && c <= 239) { len = 3; }
+    elif (c >= 240 && c <= 244) { len = 4; }
+    if (len == 0 || i + len > n) { return 0; }
+    # Only the second byte's range depends on the first.
+    if (c == 224) { lo = 160; }
+    if (c == 237) { hi = 159; }
+    if (c == 240) { lo = 144; }
+    if (c == 244) { hi = 143; }
+    var k = 1;
+    while (k < len) {
+        var b = load8(d + i + k) & 0xFF;
+        if (b < lo || b > hi) { return 0; }
+        lo = 128;
+        hi = 191;
+        k += 1;
+    }
+    return len;
+}
+
+fn _is_utf8(s) {
+    var d = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        var k = _utf8_at(d, i, n);
+        if (k == 0) { return 0; }
+        i += k;
+    }
+    return 1;
 }
 
 # ================================================================
@@ -1560,7 +1674,11 @@ fn entry_new_validated(severity, source, action, details, prev_hash) {
 # ================================================================
 # Order: id(16 raw, no prefix) → timestamp → severity_str →
 #         source → action → canonical_json(details) →
-#         agent_id → prev_hash (all length-prefixed)
+#         agent_id → prev_hash → hash_algorithm
+# Each with its length in front, but the id and `details`. JSON ends itself, except a
+# number: nothing says where 100 stops and the next length starts. entry_verify is what
+# closes that (2.15.0): with the algorithm it requires and _is_link for the prev_hash,
+# the fields after a number can be told apart from the end, one way only.
 
 # ⚠ ONE PREIMAGE, TWO FINALIZERS. 2.10.0 — kybernet audit MEDIUM-10.
 #
@@ -1646,11 +1764,58 @@ fn _entry_hash_x(e, digest_out, hex_out) {
 # Entry verification — recompute hash and compare
 # ================================================================
 
+fn _is_lower_hex(c) {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 97 && c <= 102) { return 1; }
+    return 0;
+}
+
+# 1 when `h` can be a prev_hash: none, or 64 characters that end in eight lower-case hex
+# digits, as every hash libro writes does.
+#
+# Those eight are the ones that matter, and all 64 cost a fifth of a verify. In the
+# preimage a link is its length and its text. Were one entry's bytes to be read as
+# another's with a link where the first has none, the last eight of that link would be
+# the first one's length: zeros.
+fn _is_link(h) {
+    if (h == 0) { return 1; }
+    var n = str_len(h);
+    if (n == 0) { return 1; }
+    if (n != 64) { return 0; }
+    var d = str_data(h);
+    var i = 56;
+    while (i < 64) {
+        if (_is_lower_hex(load8(d + i) & 0xFF) == 0) { return 0; }
+        i += 1;
+    }
+    return 1;
+}
+
+# 1 when the three fields that entry_verify holds to a form have it: a severity in the enum,
+# the algorithm libro computes, a prev_hash that is empty or a hash. The stores ask too,
+# and refuse an entry that would never verify.
+fn _entry_sound(e) {
+    if (severity_is_valid(load64(e + 24)) == 0) { return 0; }
+    var alg = load64(e + 80);
+    var alen = strlen(HASH_ALGORITHM);
+    if (alg == 0 || str_len(alg) != alen) { return 0; }
+    if (memeq(str_data(alg), HASH_ALGORITHM, alen) == 0) { return 0; }
+    return _is_link(load64(e + 64));
+}
+
 # 2.11.4: hashes into the stack, not the global heap. `entry_compute_hash`
 # allocated a digest, a hex string and a Str box, 112 bytes, on every call, and
 # every verify path calls this once per entry. Same digest, same comparison: the
 # 64 hex characters against the stored hash, in constant time.
+#
+# 2.15.0: and three things the comparison cannot see. A severity outside the enum hashes as
+# "Unknown" whatever its value. And `details` is hashed without a length, so a bare number
+# there could take its last digit from the length after it: 100 read as 1000, same hash,
+# same signature. The bytes that shifts need somewhere to go, and the two fields after the
+# agent id would hold them. So the algorithm must be the one libro computes, and prev_hash
+# must be empty or a hash; then no other reading of the same bytes is an entry.
 fn entry_verify(e) {
+    if (_entry_sound(e) == 0) { return 0; }
     var digest[32];
     var hex[72];
     _entry_hash_x(e, &digest, &hex);
@@ -1676,5 +1841,15 @@ fn entry_verify(e) {
 fn entry_free(e) {
     if (e == 0) { return 0; }
     fl_free(e);
+    return 0;
+}
+
+# entry_free for each entry of a vec that a reader filled and then refuses to hand out.
+fn _entries_drop(entries) {
+    var i = vec_len(entries);
+    while (i > 0) {
+        i -= 1;
+        entry_free(vec_get(entries, i));
+    }
     return 0;
 }

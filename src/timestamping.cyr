@@ -138,7 +138,9 @@ fn _der_write_sequence(buf, content, content_len) {
 #derive(accessors)
 struct ts_request { hash_alg; hash; nonce; cert_req; }
 
+# The hash is copied (2.15.0): a streaming chain's head lies in storage the chain reuses.
 fn ts_request_new(hash_hex) {
+    if (hash_hex != 0) { hash_hex = str_clone(hash_hex); }
     var r = fl_alloc(32);
     store64(r, TS_SHA256);
     store64(r + 8, hash_hex);
@@ -813,7 +815,7 @@ fn _ts_attest(hash, subject, algorithm, nonce_hex, response) {
     }
     if (_ts_token_binds(tok, hash, algorithm, nonce_hex) == 0) { return 0; }
     var a = fl_alloc(48);
-    store64(a, hash);
+    store64(a, str_clone(hash));
     store64(a + 8, subject);
     store64(a + 16, algorithm);
     store64(a + 24, tok);

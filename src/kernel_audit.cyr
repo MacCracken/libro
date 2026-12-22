@@ -1,5 +1,5 @@
-# kernel_audit.cyr — Linux kernel audit integration
-# Reads AGNOS kernel audit events from /proc/agnos/audit.
+# kernel_audit.cyr — AGNOS kernel audit integration
+# Writes events to the kernel's audit interface, /proc/agnos/audit. It reads nothing.
 
 var AGNOS_AUDIT_PATH = "/proc/agnos/audit";
 
@@ -26,6 +26,8 @@ fn classify_kernel_result(result) {
 # Log to kernel audit interface
 # ================================================================
 
+# 0 when the kernel took the line, or an error object (LIBRO_ERR_IO). The line goes in one
+# write, which is one record: a short write is a failure (2.15.0, not looked at before).
 fn log_syscall(action, data, result) {
     if (kernel_audit_available() == 0) {
         return error_new(LIBRO_ERR_IO, "AGNOS audit not available");
@@ -38,20 +40,24 @@ fn log_syscall(action, data, result) {
     # class the JSONL writer had, against a sink libro does not own and
     # cannot retroactively correct. A space is the field separator, so it is
     # encoded too.
-    var sb = str_builder_new();
+    var fd = file_open(AGNOS_AUDIT_PATH, O_WRONLY, 0);
+    if (fd < 0) {
+        return error_new(LIBRO_ERR_IO, "failed to open audit interface");
+    }
+    var sb = _sb_scratch_new();
     _sb_pct_encode_cstr(sb, action, 32);
     str_builder_add_cstr(sb, " ");
     _sb_pct_encode_cstr(sb, data, 32);
     str_builder_add_cstr(sb, " ");
     str_builder_add_int(sb, result);
     str_builder_add_cstr(sb, "\n");
-    var line = str_builder_build(sb);
-
-    var fd = file_open(AGNOS_AUDIT_PATH, 1, 0);
-    if (fd < 0) {
-        return error_new(LIBRO_ERR_IO, "failed to open audit interface");
-    }
-    file_write(fd, str_data(line), str_len(line));
+    var n = _sb_len(sb);
+    var w = file_write(fd, _sb_data(sb), n);
     file_close(fd);
+    _sb_scratch_free(sb);
+    if (w != n) {
+        sakshi_error("kernel_audit: record not written", 32);
+        return error_new(LIBRO_ERR_IO, "audit interface did not take the record");
+    }
     return 0;
 }

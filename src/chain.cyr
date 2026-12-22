@@ -23,13 +23,14 @@ fn archive_new(entries, head_hash) {
 # ================================================================
 # AuditChain — generated accessors:
 #   chain_entries, chain_prev_hash, chain_max_capacity, chain_overflow
-#   plus chain_set_* setters.
+#   plus chain_set_* setters. chain_streaming and chain_set_streaming are
+#   written out below: turning streaming on has work to do.
 # ================================================================
 #derive(accessors)
-struct chain { entries; prev_hash; max_capacity; overflow; streaming; }
+struct chain { entries; prev_hash; max_capacity; overflow; mode; }
 
-# Past the five derived fields, three slots the streaming paths own, each 0
-# until first used:
+# Past the five derived fields, three slots the streaming paths own, 0 on a
+# chain that never streamed. `_chain_stream_init` fills all three at once:
 #   +40  the scratch entry `chain_append_nokeep` reuses (2.9.0)
 #   +48  its hash scratch, `_chain_hash_scratch` (2.10.0)
 #   +56  the head slots `chain_append_a` and `chain_rewind` copy the head
@@ -71,16 +72,42 @@ fn chain_new() {
 # Each slot is {digest[32] | hex[72] | Str box[16] | ts[24] | ts box[16]} = 160.
 fn _chain_hash_scratch(c) {
     var sc = load64(c + 48);
-    if (sc == 0) {
-        sc = alloc(320);
-        store64(c + 48, sc);
+    # The slot that does not hold the current head. ⚠ Through 2.14.0 a counter at
+    # +16 chose it. That is max_capacity, so chain_export wrote the counter out and
+    # the imported chain rotated its entries away.
+    if (load64(c + 8) == sc + 104) { return sc + 160; }
+    return sc;
+}
+
+fn chain_streaming(c) { return load64(c + 32); }
+
+# Turn streaming on (1) or off (0). Turned on, a chain that holds entries rotates them
+# into its overflow archives (chain_take_overflow) and goes on from their head.
+#
+# ⚠ Through 2.14.0 this only set the flag. The chain kept its entries, every append
+# linked to the last of them, and the second one stored forked the trail.
+fn chain_set_streaming(c, on) {
+    if (on == 1 && load64(c + 32) != 1) {
+        if (vec_len(load64(c)) > 0) { vec_push(load64(c + 24), chain_rotate(c)); }
+        _chain_stream_init(c);
     }
-    # Alternate on the low bit of the slot counter kept at +16 (the chain's
-    # existing append counter slot is unused for streaming chains).
-    var n = load64(c + 16);
-    store64(c + 16, n + 1);
-    if ((n & 1) == 0) { return sc; }
-    return sc + 160;
+    store64(c + 32, on);
+    return 0;
+}
+
+# ⚠ Everything a streaming append reuses is allocated here, when the chain starts to
+# stream, never on an append: that may run inside a caller's allocation scope, and
+# what it allocated would go when the caller resets it. 2.11.4 for the head slots,
+# 2.15.0 for the rest.
+fn _chain_stream_init(c) {
+    if (load64(c + 56) != 0) { return 0; }
+    var e = fl_alloc(88);
+    memset(e, 0, 88);
+    entry_set_hash_algorithm(e, str_from(HASH_ALGORITHM));
+    store64(c + 40, e);
+    store64(c + 48, alloc(320));
+    store64(c + 56, alloc(176));
+    return 0;
 }
 
 # A chain that links entries but RETAINS none of them (2.8.4).
@@ -105,10 +132,7 @@ fn _chain_hash_scratch(c) {
 # passes to the caller, who should `entry_free` it once persisted.
 fn chain_new_streaming() {
     var c = chain_new();
-    store64(c + 32, 1);
-    # The head slots are allocated here, when the chain is made, not on the
-    # first `chain_append_a`, which may run inside a caller's allocation scope.
-    store64(c + 56, alloc(176));
+    chain_set_streaming(c, 1);
     return c;
 }
 
@@ -133,10 +157,6 @@ fn _chain_keep_head(c, h) {
         return 0;
     }
     var hs = load64(c + 56);
-    if (hs == 0) {
-        hs = alloc(176);
-        store64(c + 56, hs);
-    }
     var slot = hs;
     if (load64(c + 8) == hs + 72) { slot = hs + 88; }
     memcpy(slot, str_data(h), n);
@@ -181,13 +201,12 @@ fn chain_head_hash(c) {
         var last = vec_get(entries, n - 1);
         return entry_hash(last);
     }
-    # 2.8.11 — a STREAMING chain retains no entries by design and keeps its
-    # head in the prev_hash carry slot (see _chain_retain). This returned 0
-    # for it, so anchor_new / timestamping built from a streaming chain bound
-    # to an EMPTY head and then verified as valid — an anchor attesting to
-    # nothing, reported as ANCHOR_VALID.
-    if (load64(c + 32) == 1) { return load64(c + 8); }
-    return 0;
+    # No live entries: the head is in the prev_hash slot, which the next append links
+    # to. That is a streaming chain, always, and a retaining one whose entries have
+    # rotated away or been archived. 0 is a chain that never had an entry. ⚠ Answering
+    # 0 for either of the others made anchor_new bind an EMPTY head and call it valid:
+    # fixed for streaming chains in 2.8.11, for the rest in 2.15.0.
+    return load64(c + 8);
 }
 
 # ================================================================
@@ -197,8 +216,7 @@ fn chain_head_hash(c) {
 fn chain_append(c, severity, source, action, details) {
     _chain_auto_rotate(c);
 
-    # Determine prev_hash
-    var prev = _chain_prev_link(c);
+    var prev = _chain_prev_kept(c);
     var e = entry_new(severity, source, action, details, prev);
     _chain_retain(c, e);
     sakshi_debug("chain: append", 13);
@@ -248,12 +266,7 @@ fn chain_append_nokeep(c, severity, source, action, details) {
     _chain_auto_rotate(c);
     var prev = _chain_prev_link(c);
     var scratch = load64(c + 40);
-    if (scratch == 0) {
-        scratch = entry_new(severity, source, action, details, prev);
-        store64(c + 40, scratch);
-    } else {
-        entry_refill_into(scratch, _chain_hash_scratch(c), severity, source, action, details, prev);
-    }
+    entry_refill_into(scratch, _chain_hash_scratch(c), severity, source, action, details, prev);
     _chain_retain(c, scratch);
     sakshi_debug("chain: append", 13);
     return chain_head_hash(c);
@@ -284,8 +297,16 @@ fn chain_append_nokeep(c, severity, source, action, details) {
 # freelist block, and `fl_free` would read a header that is not there. Reset `a`
 # instead. A writer moving here from `chain_append` + `entry_free` drops the free.
 fn chain_append_a(a, c, severity, source, action, details) {
+    return chain_append_with_agent_a(a, c, severity, source, action, details, 0);
+}
+
+# The same with an agent id, 0 for none (2.15.0). ⚠ On a streaming chain use this, or
+# chain_append_with_agent, never entry_with_agent on an entry already appended: that
+# gives the entry a new hash, and the chain has linked its successor to the old one.
+fn chain_append_with_agent_a(a, c, severity, source, action, details, agent_id) {
     if (a == 0 || load64(c + 32) != 1) {
-        return chain_append(c, severity, source, action, details);
+        if (agent_id == 0) { return chain_append(c, severity, source, action, details); }
+        return chain_append_with_agent(c, severity, source, action, details, agent_id);
     }
     _chain_auto_rotate(c);
     var prev = _chain_prev_link(c);
@@ -294,7 +315,7 @@ fn chain_append_a(a, c, severity, source, action, details) {
         sakshi_error("chain: the allocator refused the entry", 38);
         return 0;
     }
-    var e = entry_new_in(blk, severity, source, action, details, prev);
+    var e = _entry_new_in_x(blk, severity, source, action, details, prev, agent_id);
     _chain_keep_head(c, entry_hash(e));
     sakshi_debug("chain: append", 13);
     return e;
@@ -341,7 +362,7 @@ fn chain_append_batch(c, severities, sources, actions, details_vec) {
     var n = vec_len(severities);
     var entries = load64(c);
     var out = vec_new();
-    var prev = _chain_prev_link(c);
+    var prev = _chain_prev_kept(c);
     var i = 0;
     while (i < n) {
         var e = entry_new(
@@ -363,14 +384,26 @@ fn chain_append_batch(c, severities, sources, actions, details_vec) {
 fn chain_append_with_agent(c, severity, source, action, details, agent_id) {
     _chain_auto_rotate(c);
 
-    var prev = _chain_prev_link(c);
+    var prev = _chain_prev_kept(c);
     var e = entry_new(severity, source, action, details, prev);
     entry_with_agent(e, agent_id);
     _chain_retain(c, e);
     return e;
 }
 
-# Get the prev_hash for a new entry
+# The prev_hash for an entry the caller keeps. ⚠ When the head lies in storage the
+# chain reuses, the entry gets a copy: through 2.14.0 it got the pointer, and two
+# appends or rewinds later the entry in the caller's hands linked somewhere else.
+fn _chain_prev_kept(c) {
+    var p = _chain_prev_link(c);
+    var sc = load64(c + 48);
+    var hs = load64(c + 56);
+    if (sc != 0 && (p == sc + 104 || p == sc + 264)) { return str_clone(p); }
+    if (hs != 0 && (p == hs + 72 || p == hs + 160)) { return str_clone(p); }
+    return p;
+}
+
+# The prev_hash for a new entry
 fn _chain_prev_link(c) {
     var entries = load64(c);
     var n = vec_len(entries);
@@ -382,7 +415,7 @@ fn _chain_prev_link(c) {
     if (pch != 0) {
         return pch;
     }
-    return str_from("");
+    return libro_empty_str();
 }
 
 # ================================================================
@@ -391,7 +424,7 @@ fn _chain_prev_link(c) {
 
 fn _chain_auto_rotate(c) {
     var cap = load64(c + 16);
-    if (cap == 0) { return 0; }
+    if (cap < 1) { return 0; }                  # no limit; a negative one rotated every append
     var entries = load64(c);
     if (vec_len(entries) >= cap) {
         sakshi_info("chain: auto-rotate at capacity", 30);
@@ -410,10 +443,12 @@ fn chain_rotate(c) {
     var n = vec_len(entries);
     sakshi_info("chain: rotate", 13);
 
+    # With no live entries, the head the chain still has (2.15.0; "" before).
     var head = libro_empty_str();
     if (n > 0) {
-        var last = vec_get(entries, n - 1);
-        head = entry_hash(last);
+        head = entry_hash(vec_get(entries, n - 1));
+    } elif (load64(c + 8) != 0) {
+        head = str_clone(load64(c + 8));
     }
 
     var arch = archive_new(entries, head);
@@ -439,18 +474,8 @@ fn chain_take_overflow(c) {
 # ================================================================
 
 fn chain_from_entries(entries) {
-    # The same 64 bytes as chain_new. Through 2.11.3 this was 40, so a chain
-    # made here and switched to streaming with chain_set_streaming read its
-    # scratch slots past the end of the block. 2.11.4.
-    var c = fl_alloc(64);
+    var c = chain_new();
     store64(c, entries);
-    store64(c + 8, 0);
-    store64(c + 16, 0);
-    store64(c + 24, vec_new());
-    store64(c + 32, 0);
-    store64(c + 40, 0);
-    store64(c + 48, 0);
-    store64(c + 56, 0);
     return c;
 }
 
@@ -555,8 +580,9 @@ fn chain_page(c, offset, limit) {
     if (start > n) { start = n; }
     var lim = limit;
     if (lim < 0) { lim = 0; }
+    # Not start + lim: that wraps for the largest limit a caller can ask for.
+    if (lim > n - start) { lim = n - start; }
     var end = start + lim;
-    if (end > n) { end = n; }
 
     var result = vec_new();
     var i = start;

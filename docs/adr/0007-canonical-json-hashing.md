@@ -70,7 +70,14 @@ formatter into a hash preimage.
 
 ⚠ **A number too extreme to expand exactly** (`1e100000`) is REJECTED by the
 validator and takes the injective raw fallback — so the normal form is always
-bounded, and there is no cliff where two spellings of one value straddle a cap.
+bounded.
+
+**Correction (2.15.0).** This said there was no cliff where two spellings of one
+value straddle that cap. There is one. The cap of 1,024 digits counts them as
+written, before zeros are dropped, so `1` and `1.000…` with 1,024 zeros, `0` and
+`0e1024`, or `1e-1023` and `10e-1024` are equal values with different digests. The
+direction is safe, a false mismatch and never a collision. Counting after the zeros
+are dropped would change digests, so it belongs with the next preimage change.
 
 ## Superseded by the above — what "canonical" meant in 2.8.11
 

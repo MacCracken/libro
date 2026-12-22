@@ -156,6 +156,55 @@ fn bench_patrastore_load_page(ignored) {
     return 0;
 }
 
+# 2.15.0: a store of 2,000 with the order index and one without. A page and the newest
+# number are found by number, where the plain store reads from the start.
+var _b_ps_plain_2k = 0;
+var _b_ps_order_2k = 0;
+
+fn bench_patrastore_newest_page_plain(ignored) {
+    patrastore_load_page_a(_b_ps_arena, _b_ps_plain_2k, 1990, 10);
+    reset_via(_b_ps_arena);
+    return 0;
+}
+
+fn bench_patrastore_newest_page_order(ignored) {
+    patrastore_load_page_a(_b_ps_arena, _b_ps_order_2k, patrastore_end(_b_ps_order_2k) - 10, 10);
+    reset_via(_b_ps_arena);
+    return 0;
+}
+
+fn bench_patrastore_verify_2k_plain(ignored) {
+    patrastore_verify_streamed(_b_ps_plain_2k);
+    return 0;
+}
+
+fn bench_patrastore_verify_2k_order(ignored) {
+    patrastore_verify_streamed(_b_ps_order_2k);
+    return 0;
+}
+
+var _b_ps_order = 0;
+fn bench_patrastore_append_50_order(ignored) {
+    patrastore_append_batch(_b_ps_order, _b_ps_entries_50);
+    return 0;
+}
+
+# A fresh store at `path` holding 2,000 entries.
+fn _b_ps_2k(path) {
+    sys_unlink(path);
+    var ps = patrastore_open(str_from(path));
+    patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+    var c = chain_new_streaming();
+    patrastore_begin(ps);
+    var i = 0;
+    while (i < 2000) {
+        patrastore_append(ps, chain_append(c, SEV_INFO, str_from("s"), str_from("a"), _b_det));
+        i += 1;
+    }
+    patrastore_commit(ps);
+    return ps;
+}
+
 fn bench_patrastore_load_verify_50(ignored) {
     patrastore_load_and_verify(_b_ps_query);
     return 0;
@@ -231,7 +280,7 @@ fn main() {
     var bj = 0;
     while (bj < 50) {
         chain_append(bench_chain, SEV_INFO, str_from("svc-bench"),
-            str_from("bench-act"), _b_det);
+          str_from("bench-act"), _b_det);
         bj = bj + 1;
     }
     _b_ps_entries_50 = chain_entries(bench_chain);
@@ -302,6 +351,29 @@ fn main() {
     bench_run(b14, &bench_patrastore_verify_streamed_50, 50);
     vec_push(benches, b14);
 
+    sys_unlink("/tmp/libro_bench_ps_order.patra");
+    _b_ps_order = patrastore_open(str_from("/tmp/libro_bench_ps_order.patra"));
+    patrastore_create_order_index(_b_ps_order);
+    var b15 = bench_new("patra_append_50_batch_order");
+    bench_run(b15, &bench_patrastore_append_50_order, 5);
+    vec_push(benches, b15);
+
+    _b_ps_plain_2k = _b_ps_2k("/tmp/libro_bench_ps_plain_2k.patra");
+    _b_ps_order_2k = _b_ps_2k("/tmp/libro_bench_ps_order_2k.patra");
+    patrastore_create_order_index(_b_ps_order_2k);
+    var b16 = bench_new("patra_newest_10_of_2000");
+    bench_run(b16, &bench_patrastore_newest_page_plain, 20);
+    vec_push(benches, b16);
+    var b17 = bench_new("patra_newest_10_of_2000_order");
+    bench_run(b17, &bench_patrastore_newest_page_order, 20);
+    vec_push(benches, b17);
+    var b18 = bench_new("patra_verify_streamed_2000");
+    bench_run(b18, &bench_patrastore_verify_2k_plain, 10);
+    vec_push(benches, b18);
+    var b19 = bench_new("patra_verify_streamed_2000_order");
+    bench_run(b19, &bench_patrastore_verify_2k_order, 10);
+    vec_push(benches, b19);
+
     println("");
     bench_report_all(benches);
     bench_history_write("libro_io", benches);
@@ -309,6 +381,15 @@ fn main() {
     file_close(_b_dev_null);
     sys_unlink("/tmp/libro_bench_fs.jsonl");
     patrastore_close(_b_ps_full);
+    patrastore_close(_b_ps_order);
+    patrastore_close(_b_ps_plain_2k);
+    patrastore_close(_b_ps_order_2k);
+    sys_unlink("/tmp/libro_bench_ps_order.patra");
+    sys_unlink("/tmp/libro_bench_ps_order.patra.wal");
+    sys_unlink("/tmp/libro_bench_ps_plain_2k.patra");
+    sys_unlink("/tmp/libro_bench_ps_plain_2k.patra.wal");
+    sys_unlink("/tmp/libro_bench_ps_order_2k.patra");
+    sys_unlink("/tmp/libro_bench_ps_order_2k.patra.wal");
     patrastore_close(_b_ps_batch);
     patrastore_close(_b_ps_query);
     sys_unlink("/tmp/libro_bench_ps_full.patra");

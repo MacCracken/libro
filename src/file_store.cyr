@@ -4,17 +4,19 @@
 
 # ================================================================
 # FileStore — generated accessors:
-#   filestore_path, filestore_count (+ setters), filestore_cpath
-# `cpath` is the null-terminated cstr cached once at open.
+#   filestore_path, filestore_count, filestore_cpath, filestore_size (+ setters)
+# `cpath` is the null-terminated cstr cached once at open. `count` is the number of
+# records when the file was `size` bytes long, -1 when not known.
 # ================================================================
 #derive(accessors)
-struct filestore { path; count; cpath; }
+struct filestore { path; count; cpath; size; }
 
 fn filestore_open(path) {
     sakshi_info("filestore: open", 15);
-    var s = fl_alloc(24);
+    var s = fl_alloc(32);
     store64(s, path);
     store64(s + 8, -1);
+    store64(s + 24, -1);
 
     var cpath = _entry_to_cstr(path);
     store64(s + 16, cpath);
@@ -30,38 +32,108 @@ fn filestore_open(path) {
 # Append — write entry as JSON line with exclusive lock
 # ================================================================
 
+# 0 when the record is in the file, -1 when it is not: an entry that would never verify,
+# no such file, a full disk. chain_rewind(c, e) then puts the chain back, so that the next entry does not
+# link to a record nobody has. ⚠ Through 2.14.0 it answered 0 whatever happened (2.15.0).
+#
+# Under the lock, so that one failed write never costs a later record:
+#   - a last line with no newline, which a crash or a full disk leaves, is ended first.
+#     It stays, and the log says so when verified; the new record used to be glued to it,
+#     and was lost with it. A log this process may not read is ended every time: the
+#     readers pass over the empty lines.
+#   - a record that did not fit is taken out again, where the system can shorten a file.
 fn filestore_append(s, e) {
     sakshi_debug("filestore: append", 17);
-    var cpath = filestore_cpath(s);
-
-    # Build JSON line
-    var sb = str_builder_new();
+    if (s == 0 || e == 0) { return -1; }
+    if (_entry_sound(e) == 0) {
+        sakshi_error("filestore: append rejected, entry not stored", 44);
+        return -1;
+    }
+    var sb = _sb_scratch_new();
     _filestore_entry_json(sb, e);
-    str_builder_add_cstr(sb, "\n");
-    var line = str_builder_build(sb);
+    str_builder_putc(sb, 10);
+    var r = _fs_append_line(filestore_cpath(s), sb);
+    _sb_scratch_free(sb);
+    if (r != 0) { sakshi_error("filestore: record not written", 29); }
+    return r;
+}
 
-    # Atomic append with lock
-    file_append_locked(cpath, str_data(line), str_len(line));
-
-    # Invalidate count cache
-    store64(s + 8, -1);
-    return 0;
+fn _fs_append_line(cpath, sb) {
+    var flags = O_CREAT;
+    #ifndef CYRIUS_TARGET_AGNOS
+    flags = O_CREAT | O_APPEND;
+    #endif
+    # Reading too, for the last byte. A log its writer may only write is still written.
+    var readable = 1;
+    var fd = file_open(cpath, O_RDWR | flags, 0x1A4);
+    if (fd < 0) {
+        readable = 0;
+        fd = file_open(cpath, O_WRONLY | flags, 0x1A4);
+    }
+    if (fd < 0) { return -1; }
+    file_lock(fd);
+    var size = _fs_file_size(fd);
+    if (readable == 1 && size > 0) {
+        var last[8];
+        xlseek(fd, size - 1, 0);
+        if (file_read(fd, &last, 1) == 1 && (load8(&last) & 0xFF) != 10) {
+            sakshi_warn("filestore: the last record was cut short", 40);
+            _write_all(fd, "\n", 1);
+        }
+        xlseek(fd, 0, 2);
+    }
+    if (readable == 0 && size > 0) { _write_all(fd, "\n", 1); }
+    var r = _sb_write(sb, fd);
+    #ifndef CYRIUS_TARGET_MACOS
+    if (r != 0 && size >= 0) { sys_ftruncate(fd, size); }
+    #endif
+    file_unlock(fd);
+    file_close(fd);
+    return r;
 }
 
 # ================================================================
 # Load all — read file, parse JSON Lines, return vec of entries
 # ================================================================
-# Scratch read buffer — right-sized per call via lseek(fd, 0, SEEK_END),
-# so the bump allocator never orphans 64KB-doubling intermediate buffers
-# on large files. 2.0 replaced the 1.x doubling scheme; see CHANGELOG.
-
-var _fs_buf = 0;
-var _fs_buf_size = 0;
 
 # lseek(fd, 0, SEEK_END) — the file's size in bytes, or negative on error.
 # xlseek is stdlib io's portable spelling (whence 0 = SET, 1 = CUR, 2 = END).
 fn _fs_file_size(fd) {
     return xlseek(fd, 0, 2);
+}
+
+# All of an open file: (its bytes, how many), in a freelist block the caller gives back.
+# (0, 0) when any of it cannot be read. ⚠ A read error is not the end of the file: it was
+# taken for one through 2.14.0, and a log that could not be read verified as a short one.
+#
+# The block is this call's own. The buffer was a global through 2.14.0, and two threads
+# verifying two logs read each other's: an altered log came back clean 17 times in 400.
+fn _fs_read_all(fd) {
+    var size = _fs_file_size(fd);
+    if (size < 0) { return (0, 0); }
+    xlseek(fd, 0, 0);
+    var buf = fl_alloc(size + 1);
+    if (buf == 0) { return (0, 0); }
+    var total = 0;
+    while (total < size) {
+        var n = file_read(fd, buf + total, size - total);
+        if (n < 0) {
+            fl_free(buf);
+            return (0, 0);
+        }
+        if (n == 0) { size = total; }
+        total += n;
+    }
+    return (buf, total);
+}
+
+# (start, end) of the next line with anything on it at or after `pos`, or (-1, 0).
+fn _fs_line(buf, pos, total) {
+    while (pos < total && (load8(buf + pos) & 0xFF) == 10) { pos += 1; }
+    if (pos >= total) { return (0 - 1, 0); }
+    var end = pos;
+    while (end < total && (load8(buf + end) & 0xFF) != 10) { end += 1; }
+    return (pos, end);
 }
 
 # Load every entry, or a libro error object if the file cannot be READ.
@@ -79,88 +151,66 @@ fn _fs_file_size(fd) {
 # tell. To check a log, use filestore_load_and_verify or
 # filestore_verify_streamed, which refuse it (2.11.3).
 fn filestore_load_all_or_err(s) {
-    return _filestore_load(s, 0);
+    return _filestore_load(s, 0, 0);
 }
 
-# The loader behind both. `strict` 1 turns a record that does not parse into a
+# The loader behind them. `strict` 1 turns a record that does not parse into a
 # LIBRO_ERR_JSON error whose index is the record's position (blank lines do not
-# count); `strict` 0 skips it and warns.
-fn _filestore_load(s, strict) {
+# count); `strict` 0 skips it and warns. With a `filter`, only the entries that match.
+fn _filestore_load(s, strict, filter) {
     sakshi_info("filestore: load all", 19);
-    var cpath = filestore_cpath(s);
-    var fd = file_open(cpath, O_RDONLY, 0);
+    var fd = file_open(filestore_cpath(s), O_RDONLY, 0);
     if (fd < 0) {
         sakshi_error("filestore: open failed", 22);
         return error_new(LIBRO_ERR_IO, "filestore: cannot open log for reading");
     }
-
-    # Shared lock for reading
     file_lock_shared(fd);
-
-    # Size the read buffer to the file exactly (fall back to 4 KB for empty).
-    var fsize = _fs_file_size(fd);
-    if (fsize < 0) { fsize = 0; }
-    xlseek(fd, 0, 0);   # back to SEEK_SET so file_read starts at 0
-    var needed = fsize + 1;
-    if (needed < 4096) { needed = 4096; }
-    if (needed > _fs_buf_size) {
-        _fs_buf = alloc(needed);
-        _fs_buf_size = needed;
-    }
-
-    var total_read = 0;
-    var entries = vec_new();
-
-    var read_done = 0;
-    while (read_done == 0) {
-        var n = file_read(fd, _fs_buf + total_read, _fs_buf_size - total_read);
-        if (n <= 0) {
-            read_done = 1;
-        } else {
-            total_read = total_read + n;
-        }
-    }
-
+    var buf, total = _fs_read_all(fd);
     file_unlock(fd);
     file_close(fd);
+    if (buf == 0) {
+        sakshi_error("filestore: read failed", 22);
+        return error_new(LIBRO_ERR_IO, "filestore: cannot read log");
+    }
 
-    # Parse JSON Lines
-    var pos = 0;
+    var entries = vec_new();
+    var blk[248];
     var rec = 0;
-    while (pos < total_read) {
-        # Find end of line
-        var eol = pos;
-        while (eol < total_read && (load8(_fs_buf + eol) & 0xFF) != 10) {
-            eol += 1;
-        }
-
-        var line_len = eol - pos;
-        if (line_len > 0) {
-            # Clone the line out of the shared `_fs_buf` read buffer before
-            # parsing. `_fs_buf` is re-used (and may be reallocated larger)
-            # on the next `filestore_load_all` call, so any `Str` that
-            # wraps a pointer into it — including the derived
-            # `str_new(data + offset, ...)` pointers produced by
-            # `json_parse` — would dangle once a second load runs.
-            # See docs/audit/2026-04-19-audit.md Finding 3.
-            var line_str = str_clone(str_new(_fs_buf + pos, line_len));
-            var e = _filestore_parse_entry(line_str);
-            if (e != 0) {
-                vec_push(entries, e);
+    var bad = 0 - 1;
+    var pos = 0;
+    while (pos < total && bad < 0) {
+        var at, eol = _fs_line(buf, pos, total);
+        pos = total;
+        if (at >= 0) {
+            # Read where it lies: only what is kept is copied.
+            if (_fs_record_into(buf + at, eol - at, &blk, &blk + 88) == 1) {
+                var keep = 1;
+                if (filter != 0) { keep = query_matches(filter, &blk); }
+                if (keep == 1) { vec_push(entries, _entry_keep(&blk)); }
             } elif (strict == 1) {
                 sakshi_error("filestore: record does not parse", 32);
-                return _filestore_err_record(rec);
+                bad = rec;
             } else {
                 sakshi_warn("filestore: skipped a record that does not parse", 47);
             }
             rec += 1;
+            pos = eol;
         }
-
-        pos = eol + 1;
     }
-
-    store64(s + 8, vec_len(entries));
+    fl_free(buf);
+    if (bad >= 0) {
+        _entries_drop(entries);
+        return _filestore_err_record(bad);
+    }
+    _fs_count_is(s, rec, total);
     return entries;
+}
+
+fn _fs_count_is(s, count, size) {
+    store64(s + 24, 0 - 1);
+    store64(s + 8, count);
+    store64(s + 24, size);
+    return count;
 }
 
 # The error a verifier returns for a record that does not parse. `rec` is the
@@ -187,41 +237,50 @@ fn filestore_load_all(s) {
 }
 
 # ================================================================
-# Len — count entries (loads if cache invalid)
+# Len — count records
 # ================================================================
 
-var _fs_lenbuf = 0;
-
+# How many records the log holds: its lines, blank ones not counted, whether they parse
+# or not. Counted again when the file has another size than last time, so entries another
+# handle or process wrote are seen (2.15.0).
+#
+# ⚠ 0 also when the log cannot be read, and filestore_is_empty is then 1:
+# filestore_load_all_or_err tells the two apart.
 fn filestore_len(s) {
-    var cached = load64(s + 8);
-    if (cached != -1) { return cached; }
-
-    # Count lines in file
-    var cpath = filestore_cpath(s);
-    var fd = file_open(cpath, O_RDONLY, 0);
+    var fd = file_open(filestore_cpath(s), O_RDONLY, 0);
     if (fd < 0) { return 0; }
     file_lock_shared(fd);
-
-    # 2.8.11 — reuse the module scratch buffer. This was `alloc(4096)` on
-    # every call, and alloc() is the bump allocator: never reclaimed. A
-    # long-lived consumer polling filestore_len leaked 4 KB per call.
-    if (_fs_lenbuf == 0) { _fs_lenbuf = alloc(4096); }
-    var buf = _fs_lenbuf;
+    var size = _fs_file_size(fd);
+    if (size == load64(s + 24)) {
+        file_unlock(fd);
+        file_close(fd);
+        return load64(s + 8);
+    }
+    xlseek(fd, 0, 0);
+    var buf[4096];
     var count = 0;
+    var in_line = 0;
     var n = 1;
     while (n > 0) {
-        n = file_read(fd, buf, 4096);
+        n = file_read(fd, &buf, 4096);
         var i = 0;
         while (i < n) {
-            if ((load8(buf + i) & 0xFF) == 10) { count = count + 1; }
-            i += 1;
+            if ((load8(&buf + i) & 0xFF) == 10) {
+                in_line = 0;
+                i += 1;
+            } else {
+                if (in_line == 0) { count += 1; }
+                in_line = 1;
+                var eol = memchr(&buf + i, 10, n - i);
+                if (eol < 0) { eol = n - i; }
+                i += eol;
+            }
         }
     }
-
     file_unlock(fd);
     file_close(fd);
-    store64(s + 8, count);
-    return count;
+    if (n < 0) { return 0; }
+    return _fs_count_is(s, count, size);
 }
 
 fn filestore_is_empty(s) {
@@ -234,7 +293,7 @@ fn filestore_is_empty(s) {
 # ================================================================
 
 fn filestore_load_and_verify(s) {
-    var entries = _filestore_load(s, 1);
+    var entries = _filestore_load(s, 1, 0);
     # 2.8.11 — propagate an unreadable log instead of verifying an empty vec
     # and reporting success. See filestore_load_all_or_err. 2.11.3 — a record
     # that does not parse is an error here too, not a skipped line.
@@ -242,34 +301,40 @@ fn filestore_load_and_verify(s) {
     var err = verify_chain(entries, 0);
     if (err != 0) {
         sakshi_error("filestore: verification failed", 30);
+        _entries_drop(entries);
         return err;
     }
     return entries;
 }
 
 # ================================================================
-# Streaming verification — O(chunk_size) entry-pointer memory
+# Streaming verification — bounded memory
 # ================================================================
-# Reads the JSONL file in 64KB byte chunks, parsing one line at a time
-# and verifying in groups of `chunk_size` entries. Cross-chunk linkage
-# is carried via `prev_tail_hash`, so it's equivalent to verify_chain
-# over the full file. Returns total verified count on success, or an
-# error pointer on failure.
+# Checks the log one record at a time, each where it lies in one buffer: the same
+# checks as filestore_load_and_verify, and the same answers. Returns the number of
+# entries, or an error object naming the first that fails. Keeps nothing (2.15.0; the
+# buffer and a copy of every record stayed on the global heap before).
 #
-# Lines longer than 64KB are not supported: a full buffer with no newline
-# aborts the scan with a LIBRO_ERR_IO error object (2.8.11). Current entry
-# JSON is well under this.
+# The buffer starts at 64 KB and doubles for a longer record (2.15.0; one was refused, and
+# with it every log that held one, though entry_new_validated takes 1 MB of details). A
+# line of 16 MB aborts the scan with a LIBRO_ERR_IO error object: escaped, the longest
+# entry that entry_new_validated takes is about 6 MB.
 
-var _fsvs_buf_size = 65536;
-var _fsvs_buf = 0;
+const _FS_LINE_MIN = 65536;
+const _FS_LINE_MAX = 16777216;
 
+# A block of twice `size` bytes that begins with what `buf` holds, or 0. Frees `buf`.
+fn _fs_grow(buf, size) {
+    var big = fl_alloc(size * 2);
+    if (big != 0) { memcpy(big, buf, size); }
+    fl_free(buf);
+    return big;
+}
+
+# `chunk_size` has no effect since 2.15.0: no more than one record is held.
 fn filestore_verify_streamed(s, chunk_size) {
     sakshi_info("filestore: verify streamed", 26);
-    if (chunk_size < 1) { chunk_size = 1; }
-    if (_fsvs_buf == 0) { _fsvs_buf = alloc(_fsvs_buf_size); }
-
-    var cpath = filestore_cpath(s);
-    var fd = file_open(cpath, O_RDONLY, 0);
+    var fd = file_open(filestore_cpath(s), O_RDONLY, 0);
     # 2.8.11 — returned 0, which is ALSO this function's success value for a
     # valid empty log, so an unreadable file read as "verified, nothing wrong".
     if (fd < 0) {
@@ -277,126 +342,74 @@ fn filestore_verify_streamed(s, chunk_size) {
           "filestore: cannot open log for streamed verification");
     }
     file_lock_shared(fd);
-
-    var buf_fill = 0;
-    var chunk = vec_new();
-    var verified = 0;
-    var offset = 0;
-    var prev_tail_hash = libro_empty_str();
-
+    var size = _FS_LINE_MIN;
+    var buf = fl_alloc(size);
+    var blk[248];
+    var link[80];
+    _link_first(&link);
+    var err = 0;
+    var i = 0;
+    var fill = 0;
     var eof = 0;
-    while (eof == 0 || buf_fill > 0) {
-        if (eof == 0 && buf_fill < _fsvs_buf_size) {
-            var n = file_read(fd, _fsvs_buf + buf_fill, _fsvs_buf_size - buf_fill);
-            if (n <= 0) { eof = 1; } else { buf_fill = buf_fill + n; }
-        }
-
-        var consumed = 0;
-        var scan_done = 0;
-        while (scan_done == 0) {
-            var nl = -1;
-            var i = consumed;
-            while (i < buf_fill && nl < 0) {
-                if ((load8(_fsvs_buf + i) & 0xFF) == 10) { nl = i; }
-                i += 1;
-            }
-            if (nl < 0) {
-                scan_done = 1;
-            } else {
-                var line_len = nl - consumed;
-                if (line_len > 0) {
-                    var line_str = str_clone(str_new(_fsvs_buf + consumed, line_len));
-                    var e = _filestore_parse_entry(line_str);
-                    if (e == 0) {
-                        # 2.11.3 — was skipped; see _filestore_err_record.
-                        sakshi_error("filestore: verify streamed — record does not parse", 52);
-                        file_unlock(fd);
-                        file_close(fd);
-                        return _filestore_err_record(offset + vec_len(chunk));
-                    }
-                    vec_push(chunk, e);
-                    if (vec_len(chunk) >= chunk_size) {
-                        var err = _fsvs_verify_chunk(chunk, offset, prev_tail_hash);
-                        if (err != 0) {
-                            file_unlock(fd);
-                            file_close(fd);
-                            return err;
-                        }
-                        var last = vec_get(chunk, vec_len(chunk) - 1);
-                        prev_tail_hash = entry_hash(last);
-                        verified = verified + vec_len(chunk);
-                        offset = offset + vec_len(chunk);
-                        chunk = vec_new();
-                    }
+    while (eof == 0 && err == 0) {
+        var n = file_read(fd, buf + fill, size - fill);
+        if (n < 0) { err = error_new(LIBRO_ERR_IO, "filestore: cannot read log"); }
+        if (n == 0) { eof = 1; }
+        if (n > 0) { fill += n; }
+        var pos = 0;
+        var more = 1;
+        while (more == 1 && err == 0) {
+            var at, eol = _fs_line(buf, pos, fill);
+            more = 0;
+            if (at < 0) {
+                pos = fill;
+            } elif (eol < fill || eof == 1) {
+                # A whole line: up to its newline, or to the end of the file.
+                if (_fs_record_into(buf + at, eol - at, &blk, &blk + 88) == 1) {
+                    err = _verify_next(&blk, i, &link);
+                } else {
+                    # 2.11.3 — was skipped; see _filestore_err_record.
+                    sakshi_error("filestore: verify streamed, a record does not parse", 51);
+                    err = _filestore_err_record(i);
                 }
-                consumed = nl + 1;
+                i += 1;
+                pos = eol;
+                more = 1;
+            } else {
+                pos = at;
             }
         }
-
-        if (consumed > 0) {
-            if (consumed < buf_fill) {
-                memcpy(_fsvs_buf, _fsvs_buf + consumed, buf_fill - consumed);
-            }
-            buf_fill = buf_fill - consumed;
-        }
-
-        # Terminal-line handling at EOF. Without this the outer loop
-        # spins forever when the file has bytes after the last newline:
-        # `eof == 0 || buf_fill > 0` stays true, inner scan finds no
-        # newline, `consumed` stays 0, no progress. Inject a synthetic
-        # newline so the scan loop treats the residual as a final line
-        # on the next iteration, then exits via the usual path.
-        # Caught by fuzz_filestore_verify_streamed in 2.0.3.
-        if (eof == 1 && consumed == 0 && buf_fill > 0 && buf_fill < _fsvs_buf_size) {
-            store8(_fsvs_buf + buf_fill, 10);
-            buf_fill = buf_fill + 1;
-        }
-
-        if (buf_fill >= _fsvs_buf_size) {
-            sakshi_error("filestore: verify streamed — line exceeds 64KB", 48);
-            file_unlock(fd);
-            file_close(fd);
+        fill -= pos;
+        memmove(buf, buf + pos, fill);
+        if (err == 0 && fill == size && size < _FS_LINE_MAX) {
+            buf = _fs_grow(buf, size);
+            size *= 2;
+            if (buf == 0) { err = error_new(LIBRO_ERR_IO, "filestore: no memory for a long record"); }
+        } elif (err == 0 && fill == size) {
+            sakshi_error("filestore: verify streamed, a line exceeds 16 MB", 48);
             # 2.8.11 — was `return 0`, i.e. "verified successfully, zero
             # entries". An over-long line ABORTS the scan with entries left
             # unverified; that must not read as a clean result.
-            return error_new(LIBRO_ERR_IO,
-              "filestore: record exceeds 64KB, verification aborted");
+            err = error_new(LIBRO_ERR_IO, "filestore: record exceeds 16 MB, verification aborted");
         }
     }
-
     file_unlock(fd);
     file_close(fd);
-
-    if (vec_len(chunk) > 0) {
-        var err2 = _fsvs_verify_chunk(chunk, offset, prev_tail_hash);
-        if (err2 != 0) { return err2; }
-        verified = verified + vec_len(chunk);
-    }
-
-    return verified;
-}
-
-# Verify a chunk's internal linkage and boundary against the prior tail hash.
-fn _fsvs_verify_chunk(chunk, offset, prev_tail_hash) {
-    var clen = vec_len(chunk);
-    if (clen == 0) { return 0; }
-    if (offset > 0) {
-        var first = vec_get(chunk, 0);
-        var fp = entry_prev_hash(first);
-        if (constant_time_eq_str(fp, prev_tail_hash) == 0) {
-            return error_integrity(offset, prev_tail_hash, fp);
-        }
-    }
-    return verify_chain(chunk, offset);
+    if (buf != 0) { fl_free(buf); }
+    if (err != 0) { return err; }
+    return i;
 }
 
 # ================================================================
-# Query — load all, apply filter
+# Query — the entries that match
 # ================================================================
 
+# ⚠ An empty vec also when the log cannot be read: a vec is all it can return.
+# filestore_load_all_or_err, then query_apply, tells the two apart.
 fn filestore_query(s, filter) {
-    var entries = filestore_load_all(s);
-    return query_apply(filter, entries);
+    var r = _filestore_load(s, 0, filter);
+    if (libro_is_error(r) == 1) { return vec_new(); }
+    return r;
 }
 
 # ================================================================
@@ -417,7 +430,7 @@ fn _filestore_entry_json(sb, e) {
     # crafted value could close its own JSON string and inject a sibling key.
     # Escaping three quarters of the fields is not escaping.
     str_builder_add_cstr(sb, "{\"id\":\"");
-    _sb_json_escape(sb, uuid_format(entry_id(e)));
+    _sb_uuid(sb, entry_id(e));
     str_builder_add_cstr(sb, "\",\"timestamp\":\"");
     _sb_json_escape(sb, entry_timestamp(e));
     str_builder_add_cstr(sb, "\",\"severity\":\"");
@@ -452,383 +465,250 @@ fn _filestore_entry_json(sb, e) {
 # JSON deserialization — parse a JSON line back to AuditEntry
 # ================================================================
 
+# The one JSON reader (2.8.11; one for all three formats since 2.15.0)
 # ================================================================
-# Flat JSON record reader (2.8.11)
-# ================================================================
 #
-# ⚠ WHY THIS EXISTS instead of bayan's json_parse.
+# Log records, the export header and proof documents are walked with the two functions
+# below, over the strict validator the canonical-JSON hasher uses. Every other reader of
+# the same bytes has to see the same thing, so what JSON readers disagree on is refused:
+# text after the end, a raw control byte in a string, a key written with escapes, and,
+# by each caller, a key that comes twice.
 #
-# bayan's flat-pair API captures string values VERBATIM — escapes undecoded,
-# by design (its own comment says so; the tagged-tree parser is the decoding
-# one). libro therefore had to run a second pass, _filestore_unescape, and
-# that pass handled only \" \\ and \n. A \t, \r, \b, \f or \uXXXX in any  #skip-lint
-# field came back still escaped, so the reloaded entry differed from the one
-# written and failed verification.
-#
-# The writer had the matching hole: it emitted raw C0 bytes for everything
-# except \n, which is invalid JSON per RFC 8259 §7 and, for a raw CR,
-# truncates the record for any reader that strips line endings.
-#
-# On top of that the flat parser is permissive: it resynchronises through
-# malformed input rather than rejecting it, which is how a record with no
-# "timestamp" was accepted and stored a NULL Str.
-#
-# The record shape libro writes is fixed and flat, so a dedicated strict
-# reader is a few dozen lines, decodes escapes inline (no second pass to fall
-# out of sync with the writer), rejects malformed records outright, and keeps
-# the integrity-critical path off a third-party parser's escape semantics.
-#
-# ⚠ Correction to an earlier draft of this comment, recorded because it was
-# wrong in a way worth not repeating: it claimed bayan mis-parsed \" inside a
-# string value on BOTH 1.4.2 and 1.5.2. That was measured against 1.4.2 twice
-# — the pin under test had been reverted mid-session without being noticed.
-# bayan 1.5.1 fixed exactly that defect (see its CHANGELOG), and 1.5.2, which
-# cyrius 6.5.34 folds, is correct: it returns `{\"user\":\"bob\"}` verbatim and
-# does not lose the following key. The quoted-details round-trip break was
-# real for libro 2.8.10 as shipped, because 2.8.10 pinned 6.5.31 (bayan
-# 1.4.2) — but it was a dep bug the toolchain bump fixes, not a libro bug,
-# and nothing here is a workaround for it.
-#
-# Returns a vec of alternating [key, value, key, value, …] Strs with escapes
-# decoded, or 0 if the line is not a well-formed flat string object.
-
-fn _fsj_is_ws(c) {
-    if (c == 32 || c == 9 || c == 10 || c == 13) { return 1; }
-    return 0;
-}
-
-# Decode one JSON string starting at data[pos] (which must be '"').
-# Returns (Str of raw decoded bytes, position after the closing quote),
-# or (0, 0) if malformed.
-#
-# ⚠ 2.8.12 — this DELEGATES to json_str_decode in entry.cyr. It used to be a
-# second, independent implementation of the same escape decoding, and the
-# canonical hasher grew a third when 2.8.12 started normalizing strings. Three
-# copies of one escape table is precisely how a writer and a reader drift
-# apart — the defect class 2.8.11 spent a release repairing. One decoder,
-# one escaper (_sb_json_escape / _cjh_emit_json_string share the same table).
-#
-# ⚠ 2.8.11 note kept: it used to hand the end position back through a
-# file-scope global `_fsj_pos`, which is a return value in a process-wide
-# slot — two threads parsing concurrently overwrote each other's position.
-fn _fsj_read_string(data, pos, slen) {
-    return json_str_decode(data, pos, slen);
-}
-
-# A bare JSON scalar (number / true / false / null), returned as its raw
-# text. Entry records are all-strings, but chain_export's header line carries
-# `"_libro_chain":1` and `"max_capacity":N` as numbers, so the reader has to
-# take both. Strict: the token must be a plausible scalar and must end at a
-# structural byte.
-fn _fsj_read_scalar(data, pos, slen) {
-    var start = pos;
-    while (pos < slen) {
-        var c = load8(data + pos) & 0xFF;
-        if (c == 44 || c == 125 || c == 93 || _fsj_is_ws(c) == 1) {
-            if (pos == start) { return (0, 0); }
-            # ⚠ COPY, do not view. _fsj_read_string decodes into a fresh
-            # buffer, so its Str outlives the line; a bare
-            # str_new(data + start, …) here would be a VIEW into the caller's
-            # line buffer, and the two readers returning different lifetimes
-            # from the same call site is how a dangling Str gets written. No
-            # current caller retains a scalar past the line — only the
-            # chain_export header uses them, and it converts immediately —
-            # but that is a property of today's callers, not of this function.
-            # See CLAUDE.md: str_from/str_new wrap, they do not copy.
-            var n = pos - start;
-            var buf = alloc(n + 1);
-            memcpy(buf, data + start, n);
-            store8(buf + n, 0);
-            return (str_new(buf, n), pos);
-        }
-        # Permitted scalar bytes: digits, sign, dot, exponent, and the
-        # lowercase letters of true/false/null.
-        if ((c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46
-          || (c >= 97 && c <= 122)) {
-            pos += 1;
-        } else {
-            return (0, 0);
-        }
-    }
-    return (0, 0);
-}
-
-# Value KINDS. 2.8.12 — the reader has to tell a quoted "null" from the bare
-# JSON literal null, because they mean different things for agent_id and the
-# old code could not distinguish them.
-var FSJ_STRING = 1;
-var FSJ_SCALAR = 2;
-
-fn _fsj_read_value(data, pos, slen) {
-    if (pos >= slen) { return (0, 0, 0); }
-    if ((load8(data + pos) & 0xFF) == 34) {
-        var sv, se = _fsj_read_string(data, pos, slen);
-        return (sv, se, FSJ_STRING);
-    }
-    var cv, ce = _fsj_read_scalar(data, pos, slen);
-    return (cv, ce, FSJ_SCALAR);
-}
+# Not bayan's json_parse, which resynchronises through malformed input: that is how a
+# record with no "timestamp" was once accepted.
 
 fn _fsj_skip_ws(data, pos, slen) {
-    while (pos < slen && _fsj_is_ws(load8(data + pos) & 0xFF) == 1) { pos += 1; }
+    while (pos < slen) {
+        var c = load8(data + pos) & 0xFF;
+        if (c != 32 && c != 9 && c != 10 && c != 13) { return pos; }
+        pos += 1;
+    }
     return pos;
 }
 
-fn _fsj_parse_flat(line) {
-    if (line == 0) { return 0; }
-    var data = str_data(line);
-    var slen = str_len(line);
-    var pos = _fsj_skip_ws(data, 0, slen);
-    if (pos >= slen || (load8(data + pos) & 0xFF) != 123) { return 0; }
-    pos += 1;
-    var out = vec_new();
-    pos = _fsj_skip_ws(data, pos, slen);
-    if (pos < slen && (load8(data + pos) & 0xFF) == 125) { return out; }
-    var stop = 0;
-    while (stop == 0) {
-        pos = _fsj_skip_ws(data, pos, slen);
-        var k, kend = _fsj_read_string(data, pos, slen);
-        if (k == 0) { return 0; }
-        pos = _fsj_skip_ws(data, kend, slen);
-        if (pos >= slen || (load8(data + pos) & 0xFF) != 58) { return 0; }
-        pos = _fsj_skip_ws(data, pos + 1, slen);
-        var v, vend, vkind = _fsj_read_value(data, pos, slen);
-        if (v == 0) { return 0; }
-        pos = _fsj_skip_ws(data, vend, slen);
-        vec_push(out, k);
-        vec_push(out, v);
-        vec_push(out, vkind);
-        if (pos >= slen) { return 0; }
-        var d = load8(data + pos) & 0xFF;
-        if (d == 44) { pos += 1; }
-        elif (d == 125) { pos += 1; stop = 1; }
-        else { return 0; }
+# The next member of the object that starts at d[start]. `pos` is `start` for the first
+# and the end of the last value for the others. (where its value starts, where it ends),
+# its key in the 16-byte `kbox`; (0, position after the brace) when there are no more;
+# (-1, 0) when it is not well-formed.
+fn _obj_next(d, start, pos, end, kbox) {
+    var p = _fsj_skip_ws(d, pos, end);
+    if (p >= end) { return (0 - 1, 0); }
+    var c = load8(d + p) & 0xFF;
+    if (pos != start && c == 125) { return (0, p + 1); }
+    var want = 44;                                    # ','
+    if (pos == start) { want = 123; }                 # '{'
+    if (c != want) { return (0 - 1, 0); }
+    p = _fsj_skip_ws(d, p + 1, end);
+    if (p >= end) { return (0 - 1, 0); }
+    c = load8(d + p) & 0xFF;
+    if (pos == start && c == 125) { return (0, p + 1); }
+    if (c != 34) { return (0 - 1, 0); }
+    var k = p + 1;
+    p = k;
+    while (p < end && (load8(d + p) & 0xFF) != 34) {
+        c = load8(d + p) & 0xFF;
+        if (c == 92 || c < 32) { return (0 - 1, 0); }
+        p += 1;
     }
-    # 2.8.12 — REJECT a duplicated key.
-    #
-    # _fsj_lookup returns the FIRST match, so a record carrying two
-    # "source" keys silently resolved to whichever came first. That turns any
-    # field-injection bug elsewhere in the pipeline from "produces a corrupt
-    # record" into "produces a record that reads as a DIFFERENT, plausible
-    # one" — the escaping fixes above close the known injection paths, and
-    # this closes the amplifier they fed.
-    var a = 0;
-    while (a + 2 < vec_len(out)) {
-        var b = a + 3;
-        while (b + 2 < vec_len(out)) {
-            if (str_eq(vec_get(out, a), vec_get(out, b)) == 1) { return 0; }
-            b += 3;
-        }
-        a += 3;
-    }
-    return out;
+    _str_box_into(kbox, d + k, p - k);
+    p = _fsj_skip_ws(d, p + 1, end);
+    if (p >= end || (load8(d + p) & 0xFF) != 58) { return (0 - 1, 0); }
+    p = _fsj_skip_ws(d, p + 1, end);
+    return _json_span(d, p, end);
 }
 
-# Compare a parsed key Str against a literal cstr without materialising a Str
-# for the literal. _filestore_parse_entry does ten lookups over a ten-pair
-# list, so the naive `str_eq(k, str_from(key))` form built up to a hundred
-# throwaway Strs per record.
-fn _fsj_key_is(k, cstr) {
+# The next element of the array that starts at d[start], in the same way.
+fn _arr_next(d, start, pos, end) {
+    var p = _fsj_skip_ws(d, pos, end);
+    if (p >= end) { return (0 - 1, 0); }
+    var c = load8(d + p) & 0xFF;
+    if (pos != start && c == 93) { return (0, p + 1); }
+    var want = 44;
+    if (pos == start) { want = 91; }                  # '['
+    if (c != want) { return (0 - 1, 0); }
+    p = _fsj_skip_ws(d, p + 1, end);
+    if (pos == start && p < end && (load8(d + p) & 0xFF) == 93) { return (0, p + 1); }
+    return _json_span(d, p, end);
+}
+
+# (p, the end of the JSON value there), or (-1, 0). The validator stops at a depth of
+# 128, for its own document; a proof holds `details` that reached it, three levels down.
+fn _json_span(d, p, end) {
+    var e = _cjv_value(d, p, end, 0 - 4);
+    if (e < 0) { return (0 - 1, 0); }
+    return (p, e);
+}
+
+# Which of the words in `names` the key in `k` is, or -1.
+fn _key_index(names, k) {
     var n = str_len(k);
-    var d = str_data(k);
     var i = 0;
-    while (i < n) {
-        var c = load8(cstr + i) & 0xFF;
-        if (c == 0) { return 0; }
-        if ((load8(d + i) & 0xFF) != c) { return 0; }
+    while ((load8(names) & 0xFF) != 0) {
+        var w = 0;
+        while ((load8(names + w) & 0xFF) != 0 && (load8(names + w) & 0xFF) != 32) { w += 1; }
+        if (w == n && memeq(names, str_data(k), n) == 1) { return i; }
+        names += w;
+        if ((load8(names) & 0xFF) == 32) { names += 1; }
         i += 1;
     }
-    if ((load8(cstr + n) & 0xFF) != 0) { return 0; }
+    return 0 - 1;
+}
+
+# The string value at d[v], decoded where it lies, as a Str in `box`: 1, or 0 if the
+# value there is not a string.
+fn _json_text(d, v, vend, box) {
+    if ((load8(d + v) & 0xFF) != 34) { return 0; }
+    var n, after = _json_str_into(d, v, vend, d + v + 1);
+    if (n < 0) { return 0; }
+    _str_box_into(box, d + v + 1, n);
     return 1;
 }
 
-fn _fsj_lookup(pairs, key) {
-    if (pairs == 0) { return 0; }
-    var n = vec_len(pairs);
+# (the number, 1) when the value at d[v] is a whole number from 0 to the largest i64, else
+# (0, 0). ⚠ All of the value: a reader that stops at the first other byte takes 3e6 for 3.
+fn _json_count(d, v, vend) {
+    if (vend - v > 19) { return (0, 0); }
+    var n = 0;
+    while (v < vend) {
+        var c = load8(d + v) & 0xFF;
+        if (c < 48 || c > 57) { return (0, 0); }
+        n = n * 10 + c - 48;
+        v += 1;
+    }
+    # No 19 digits wrap past the sign.
+    if (n < 0) { return (0, 0); }
+    return (n, 1);
+}
+
+# Find the members of the object at d[start] that `names` lists: where each one's value
+# starts and ends, 16 bytes a name in `sp`, 0 for one that is not there. Returns the
+# position after the object, or 0 when it is not well-formed or a name comes twice.
+# `only` 1 refuses any other key too.
+fn _json_members(d, start, end, names, only, sp) {
     var i = 0;
-    while (i + 2 < n) {
-        if (_fsj_key_is(vec_get(pairs, i), key) == 1) {
-            return vec_get(pairs, i + 1);
+    var p = names;
+    while ((load8(p) & 0xFF) != 0) {
+        if ((load8(p) & 0xFF) == 32) { i += 1; }
+        p += 1;
+    }
+    memset(sp, 0, (i + 1) * 16);
+    var k[16];
+    var pos = start;
+    while (pos >= 0) {
+        var v, vend = _obj_next(d, start, pos, end, &k);
+        if (v < 0) { return 0; }
+        if (v == 0) { return vend; }
+        var f = _key_index(names, &k);
+        if (f < 0 && only == 1) { return 0; }
+        if (f >= 0) {
+            # The start of a value is never 0.
+            if (str_data(sp + f * 16) != 0) { return 0; }
+            _str_box_into(sp + f * 16, v, vend);
         }
-        i += 3;
+        pos = vend;
     }
     return 0;
 }
 
-# FSJ_STRING or FSJ_SCALAR for `key`, or 0 if absent.
-fn _fsj_lookup_kind(pairs, key) {
-    if (pairs == 0) { return 0; }
-    var n = vec_len(pairs);
+# An entry's fields as JSON keys, in the writer's order.
+var _entry_keys = "id timestamp severity source action details agent_id prev_hash hash hash_algorithm";
+
+# Read the record in the `n` bytes at `d` into the 88-byte entry `e`: 1, or 0 when it is
+# not one JSON object of libro's ten fields, each at most once and each a string
+# (`null` for no agent). ⚠ The strings are decoded where they lie: `d` is written to, `e`
+# points into it, and `boxes` is room for their ten Strs, 160 bytes.
+#
+# ⚠ No other key is allowed. A field no hash covers, in a log that verifies, is a place
+# to write what the log never said.
+fn _fs_record_into(d, n, e, boxes) {
     var i = 0;
-    while (i + 2 < n) {
-        if (_fsj_key_is(vec_get(pairs, i), key) == 1) {
-            return vec_get(pairs, i + 2);
-        }
-        i += 3;
+    while (i < 10) {
+        _str_box_into(boxes + i * 16, "", 0);
+        i += 1;
     }
-    return 0;
-}
-
-fn _filestore_parse_entry(line) {
-    # 2.8.11 — the pair list is a LOCAL. It used to be published to the
-    # file-scope global `_fsp_pairs` and then read ten times through
-    # _fsp_get(), so two threads parsing concurrently — or any re-entry —
-    # assembled a single entry out of two different lines, producing a record
-    # that never existed and a false integrity violation. Same class as the
-    # 2.8.9 cross-thread prepared-statement crash, and filestore reads are a
-    # supported shape from any thread.
-    var pairs = _fsj_parse_flat(line);
-    if (pairs == 0) { return 0; }
-    if (vec_len(pairs) == 0) { return 0; }
-
-    # Extract fields from JSON pairs
-    var id_hex = _fsj_lookup(pairs, "id");
-    var ts_str = _fsj_lookup(pairs, "timestamp");
-    var sev_str = _fsj_lookup(pairs, "severity");
-    var source = _fsj_lookup(pairs, "source");
-    var action = _fsj_lookup(pairs, "action");
-    var details = _fsj_lookup(pairs, "details");
-    var agent_id = _fsj_lookup(pairs, "agent_id");
-    var prev_hash = _fsj_lookup(pairs, "prev_hash");
-    var hash = _fsj_lookup(pairs, "hash");
-    var hash_alg = _fsj_lookup(pairs, "hash_algorithm");
-
-    # 2.8.11 — timestamp and prev_hash were NOT checked, so an absent field
-    # stored a NULL Str into e+16 / e+64. entry_compute_hash calls
-    # str_data()/str_len() on both, so every verify, query and re-serialize of
-    # that entry dereferenced address 0 and SIGSEGV'd the process. A record
-    # arriving from a proof bundle or a hand-edited log is untrusted input, so
-    # this was a remote crash in the verifier. Reject the record instead.
-    if (source == 0 || action == 0 || hash == 0) { return 0; }
-    if (ts_str == 0 || prev_hash == 0) { return 0; }
-
-    # Build entry from raw fields (no hash recomputation)
-    var e = fl_alloc(88);
-
-    # Parse UUID from hex (8-4-4-4-12 format, strip dashes)
-    _filestore_parse_uuid(e, id_hex);
-
-    store64(e + 16, ts_str);
-    store64(e + 24, _parse_severity(sev_str));
-    store64(e + 32, source);
-    store64(e + 40, action);
-    if (details == 0 || str_len(details) == 0) {
-        # 2.8.12 — preserve an EMPTY details instead of rewriting it to "{}".
-        # The substitution changed the entry's details between write and
-        # read, so every entry stored with an empty details failed
-        # verification on reload — a false integrity violation on a log
-        # nobody had touched.
-        store64(e + 48, str_from(""));
-    } else {
-        # _fsj_read_string already decoded the escapes; the old
-        # _filestore_unescape second pass is gone (it would double-decode).
-        store64(e + 48, details);
-    }
-    if (agent_id != 0 && str_len(agent_id) > 0) {
-        # 2.8.11 — this tested `len == 4 && first byte == 'n'`, so EVERY
-        # four-character agent_id beginning with n — "node", "nine", "n123" —
-        # was read back as absent. The entry then hashed with an empty
-        # agent_id and reported a false integrity violation on a chain nobody
-        # had touched. Now the whole literal must match.
-        # ⚠ An agent genuinely named "null" is still read as absent; libro's
-        # own writer emits "" for absent, so this arm exists only for foreign
-        # producers.
-        # ⚠ 2.8.12 — only the BARE JSON literal `null` means absent. A
-        # QUOTED "null" is an agent whose name happens to be that word, and
-        # libro's own writer emits agent_id as a quoted string using "" for
-        # absent — so the previous string-compare made an agent literally
-        # named "null" round-trip to absent through libro's own writer and
-        # reader, hash with an empty agent_id, and report a false integrity
-        # violation. (2.8.11 fixed the "any 4 chars starting with n" version
-        # of this and left the exact-match version behind.)
-        if (_fsj_lookup_kind(pairs, "agent_id") == FSJ_SCALAR
-          && str_eq(agent_id, str_from("null")) == 1) {
-            store64(e + 56, 0);
+    var seen = 0;
+    var k[16];
+    var pos = 0;
+    var more = 1;
+    while (more == 1) {
+        var v, vend = _obj_next(d, 0, pos, n, &k);
+        if (v < 0) { return 0; }
+        if (v == 0) {
+            more = 0;
+            if (_fsj_skip_ws(d, vend, n) != n) { return 0; }
         } else {
-            store64(e + 56, agent_id);
+            var f = _key_index(_entry_keys, &k);
+            if (f < 0) { return 0; }
+            if (((seen >> f) & 1) == 1) { return 0; }
+            seen = seen | (1 << f);
+            if (_json_text(d, v, vend, boxes + f * 16) == 0) {
+                if (f != 6 || (load8(d + v) & 0xFF) != 110) { return 0; }
+            }
+            pos = vend;
         }
-    } else {
-        store64(e + 56, 0);
     }
-    store64(e + 64, prev_hash);
-    store64(e + 72, hash);
-    if (hash_alg != 0) {
-        store64(e + 80, hash_alg);
-    } else {
-        store64(e + 80, str_from(HASH_ALGORITHM));
-    }
+    # 2.8.11 — without these every reader of the entry dereferenced address 0.
+    # timestamp 1, source 3, action 4, prev_hash 7, hash 8.
+    if ((seen & 0x19A) != 0x19A) { return 0; }
+    return _entry_from_boxes(e, boxes);
+}
 
+# The entry whose ten fields, as text, are the Strs in `boxes`, in the writer's order.
+# ⚠ What is not there reads as empty, an algorithm too: such an entry does not verify.
+# It was taken for sha256 through 2.14.0, so that deleting the name went unseen.
+fn _entry_from_boxes(e, boxes) {
+    _filestore_parse_uuid(e, boxes);
+    store64(e + 16, boxes + 16);
+    store64(e + 24, _parse_severity(boxes + 32));
+    store64(e + 32, boxes + 48);
+    store64(e + 40, boxes + 64);
+    store64(e + 48, boxes + 80);
+    # No agent is written as "", or as null by export_jsonl and in proofs. An agent
+    # called "null" is a string, and is kept.
+    var agent = boxes + 96;
+    if (str_len(agent) == 0) { agent = 0; }
+    store64(e + 56, agent);
+    store64(e + 64, boxes + 112);
+    store64(e + 72, boxes + 128);
+    store64(e + 80, boxes + 144);
+    return 1;
+}
+
+# A record as an entry the caller keeps, or 0. `line` is left as it is.
+fn _filestore_parse_entry(line) {
+    if (line == 0) { return 0; }
+    var n = str_len(line);
+    var buf = fl_alloc(n + 1);
+    memcpy(buf, str_data(line), n);
+    var blk[248];
+    var e = 0;
+    if (_fs_record_into(buf, n, &blk, &blk + 88) == 1) { e = _entry_keep(&blk); }
+    fl_free(buf);
     return e;
 }
 
-fn _parse_severity(s) {
-    if (s == 0) { return SEV_INFO; }
-    var d = str_data(s);
-    var first = load8(d) & 0xFF;
-    if (first == 68) { return SEV_DEBUG; }
-    if (first == 87) { return SEV_WARNING; }
-    if (first == 69) { return SEV_ERROR; }
-    if (first == 67) { return SEV_CRITICAL; }
-    if (first == 83) { return SEV_SECURITY; }
-    return SEV_INFO;
-}
-
-# Unescape JSON string escapes (\", \\, \n)
-fn _filestore_unescape(s) {
-    var data = str_data(s);
-    var slen = str_len(s);
-    var out = alloc(slen + 1);
-    var oi = 0;
-    var i = 0;
-    while (i < slen) {
-        var c = load8(data + i) & 0xFF;
-        if (c == 92 && i + 1 < slen) {
-            var nc = load8(data + i + 1) & 0xFF;
-            if (nc == 34) { store8(out + oi, 34); oi = oi + 1; i = i + 2; }
-            if (nc == 92) { store8(out + oi, 92); oi = oi + 1; i = i + 2; }
-            if (nc == 110) { store8(out + oi, 10); oi = oi + 1; i = i + 2; }
-            if (nc != 34 && nc != 92 && nc != 110) {
-                store8(out + oi, c); oi = oi + 1; i = i + 1;
-            }
-        } else {
-            store8(out + oi, c);
-            oi += 1;
-            i += 1;
-        }
-    }
-    store8(out + oi, 0);
-    return str_new(out, oi);
-}
-
+# The 16 bytes of an id written as uuid_format writes it, 8-4-4-4-12 in lower case; all
+# zero for any other text, which no id libro makes is, so such an entry does not verify.
+# ⚠ Through 2.14.0 dashes were skipped anywhere and text after the 32nd digit was
+# ignored, so an id could be added to in a store that still verified.
 fn _filestore_parse_uuid(buf, hex_str) {
-    # 2.8.11 — zero the field UNCONDITIONALLY. This memset used to run only on
-    # the hex_str == 0 path; every other path left whatever bytes fl_alloc(88)
-    # handed back for however many of the 16 the id decoded short of. The 16
-    # id bytes are the FIRST thing entry_compute_hash feeds, so a short or
-    # empty "id" made the entry's hash depend on recycled freelist memory:
-    # the same record parsed twice produced two different hashes. Reachable
-    # from filestore_load_all, chain_import and proof JSON import.
     memset(buf, 0, 16);
     if (hex_str == 0) { return 0; }
-    # UUID format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (36 chars)
-    # Strip dashes, decode 32 hex chars to 16 bytes
+    if (str_len(hex_str) != 36) { return 0; }
     var hd = str_data(hex_str);
-    var hl = str_len(hex_str);
     var bi = 0;
-    var hi = 0;
-    while (hi < hl && bi < 16) {
-        var c = load8(hd + hi) & 0xFF;
-        if (c == 45) {
-            hi += 1;
+    var i = 0;
+    while (i < 36) {
+        var c = load8(hd + i) & 0xFF;
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != 45) { memset(buf, 0, 16); return 0; }
+            i += 1;
         } else {
-            var high = _hex_nibble(c);
-            hi += 1;
-            if (hi < hl) {
-                var low = _hex_nibble(load8(hd + hi) & 0xFF);
-                store8(buf + bi, (high << 4) | low);
-                bi += 1;
-                hi += 1;
-            }
+            var d = load8(hd + i + 1) & 0xFF;
+            if (_is_lower_hex(c) == 0 || _is_lower_hex(d) == 0) { memset(buf, 0, 16); return 0; }
+            store8(buf + bi, (_hex_nibble(c) << 4) | _hex_nibble(d));
+            bi += 1;
+            i += 2;
         }
     }
     return 0;

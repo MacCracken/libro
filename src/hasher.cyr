@@ -27,7 +27,11 @@ var HASH_ALGORITHM = "sha256";
 # declared type through to the generated getter. Filed — see
 # docs/development/dependency-watch.md. When that lands, revert these sites to
 # `str_from("")` and the diagnostic becomes load-bearing again.
-fn libro_empty_str() { return str_from(""); }
+#
+# One static box, so asking for it allocates nothing (2.15.0). Every call stores the same
+# two values, so two threads cannot disagree about them.
+var _libro_empty_box[16];
+fn libro_empty_str() { return _str_box_into(&_libro_empty_box, "", 0); }
 
 # ================================================================
 # ChainHasher — wraps a SHA-256 context

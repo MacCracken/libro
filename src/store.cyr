@@ -28,7 +28,13 @@ fn memstore_is_empty(s) {
 # Append — add entry to store
 # ================================================================
 
+# 0, or -1 for an entry that would never verify: a severity, a hash algorithm or a
+# prev_hash that is none. As the other two stores (2.15.0).
 fn memstore_append(s, e) {
+    if (e == 0 || _entry_sound(e) == 0) {
+        sakshi_error("store: append rejected, entry not stored", 40);
+        return -1;
+    }
     vec_push(load64(s), e);
     sakshi_debug("store: append", 13);
     return 0;
@@ -134,8 +140,9 @@ fn memstore_load_page(s, offset, limit) {
     if (start > n) { start = n; }
     var lim = limit;
     if (lim < 0) { lim = 0; }
+    # Not start + lim: that wraps for the largest limit a caller can ask for.
+    if (lim > n - start) { lim = n - start; }
     var end = start + lim;
-    if (end > n) { end = n; }
 
     var result = vec_new();
     var i = start;

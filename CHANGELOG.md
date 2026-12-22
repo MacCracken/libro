@@ -5,6 +5,130 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.15.0] - 2026-12-21
+
+**An audit of every module, and an opt-in order index for PatraStore.** The audit
+([`docs/audit/2026-12-21-audit.md`](docs/audit/2026-12-21-audit.md)) found 53 defects, and a
+review of their fixes 16 more. No digest changes: every chain, proof and anchor written by
+2.8.12 or later still verifies, unless it holds one of the edits listed under *Fixed*.
+
+### ⚠ Changed for callers
+
+Most of these turn a silent wrong answer into an error. Check a consumer for each:
+
+- **Writers report failure.** `filestore_append`, `export_jsonl`, `export_csv` and
+  `chain_export` return -1 when the disk did not take it, and `log_syscall` an error object.
+  They answered 0 whatever happened. `patrastore_close` returns patra's code when the last
+  sync fails.
+- **`patrastore_append_batch` stops at the first entry the store refuses**, and returns how
+  many are stored; -1 when the final sync fails. It went on, and the store never verified
+  again.
+- **An error from `patrastore_append` does not mean the entry is not stored.** After a failed
+  sync the row is there. Ask the new `patrastore_has` before `chain_rewind`. This is not new
+  behaviour, but the guide said to rewind on any code, and a chain rewound past a stored
+  entry forks for good.
+- **No store takes an entry that could never verify**: a severity outside the enum, an
+  algorithm other than `sha256`, a `prev_hash` that is neither empty nor a hash. A chain
+  seeded with a word (`chain_set_prev_hash(c, "genesis")`) no longer verifies.
+- **Records are read strictly**, in logs, snapshots and proof documents: ten known keys, each
+  once, nothing after the closing brace, whole numbers whole.
+- **`patrastore_open` refuses an `audit_entries` table that is not libro's.** It crashed on one.
+- **`chain_export` writes beside the file and renames.** The path must be a file in a
+  directory that can be written, and a symlink there is replaced.
+- **Retention presets keep what they name**: SOX 2,557 days, HIPAA 2,192, PCI DSS 366. They
+  were one or two days short.
+- **`chunk_size` of `filestore_verify_streamed` has no effect.** One record is held at a time.
+- `sign_entry`, `sign_tree_head`, `proof_build_signed` and the key constructors return 0 when
+  there is no usable key, and `proof_with_consistency` / `proof_with_inclusion` when there is
+  no such proof.
+
+### Added: the order index (`src/patra_store.cyr`)
+
+- **`patrastore_create_order_index(s)`** gives each entry its number in the store, with an
+  index on it. At 20,000 entries the newest 50 take 0.17 ms where they took 56, and a streamed
+  verify peaks at 13 MB of process memory where it took 51. ⚠ The verify is slower with it (124
+  ms against 74), and an append takes 35 µs against 22.
+- On a store that holds entries it rewrites the table in one transaction, about a second for
+  20,000. A crash or a full disk leaves the old table.
+- ⚠ **One way.** A libro before 2.15.0 can read the store and not append to it; one before
+  2.11.4 cannot open it. Stores without the index are as they were.
+- ⚠ The numbers are a shortcut and never evidence: no hash covers them, and a walk checks
+  them against the rows.
+- **`patrastore_end(s)`** is where the next entry goes, -1 when the store cannot be read.
+
+### Added
+
+- `patrastore_has(s, e)`: whether the store holds an entry.
+- `proof_verify_signed_from`, `proof_verify_unsigned_from` and `proof_continues_from`: proofs of
+  a chain that has rotated or been trimmed. None of those ever verified.
+- `verifying_key_from_hex`, for a key that comes from configuration.
+- `merkle_verify_inclusion_at` and `merkle_verify_consistency_between`, which take the index
+  and the sizes a proof has to be for.
+- `chain_append_with_agent_a`; `LIBRO_ERR_FIELD_INVALID`; `ANCHOR_SELF_HASH_INVALID`.
+
+### Fixed
+
+The audit report has all of them. The ones that matter most:
+
+- **A number in `details` could be changed under the same hash and signature.** `details` is
+  the one field hashed without a length, so `100` with a chosen agent id could hash as `1000`
+  with another. `entry_verify` now accepts only what leaves one reading. The report has the
+  proof.
+- **The stored severity and id could be edited and still verified**, since the readers looked
+  at the severity's first letter and the id's hex digits. So could text after a record.
+- **One PatraStore handle shared by threads lost entries**, and sometimes the file. Each store
+  has its own lock now.
+- **Two threads verifying two logs shared a buffer**: a tampered log verified clean 17 times in
+  400.
+- **An entry from `chain_append` on a streaming chain had its `prev_hash` rewritten** by later
+  appends, and storing it then broke the trail.
+- **Every entry of 29 February was stamped `YYYY-03-00`.**
+- **`libro_is_error` crashed on a successful count** of 65,536 or more that was a multiple of 8.
+- **A bundle's inclusion proof passed with any index**, or with an inner node as its leaf.
+- **The integration guide took the public key from the signature it was checking**, which
+  accepts every forgery. If you copied that code, change it.
+- **The guide's Landlock example did not compile**, and as written would not have been applied.
+- `filestore_verify_streamed` refused a log that held one record over 64 KB. It takes 16 MB.
+
+### Performance
+
+2.14.0 and 2.15.0 in turn on one core, the smallest of seven runs each:
+
+| | 2.14.0 | 2.15.0 | |
+|---|---:|---:|---:|
+| `export_csv_100` | 164.5 µs | 108.0 µs | -34% |
+| `stream_publish` | 424 ns | 323 ns | -24% |
+| `filestore_load_10` | 47.7 µs | 37.1 µs | -22% |
+| `export_jsonl_100` | 244.5 µs | 219.1 µs | -10% |
+| `chain_verify_100` | 113.6 µs | 118.0 µs | +4% |
+| `streamed_verify_100` | 109.5 µs | 115.0 µs | +5% |
+| `chain_review_100` | 133.8 µs | 141.9 µs | +6% |
+
+The three slower rows pay for what `entry_verify` now checks. The other 34 moved by 8% or less,
+and none of them up by more than 2%.
+
+### Tests
+
+**1213 → 1736 default (+523); 1748 with `-D LIBRO_TPM`, 1786 with `-D LIBRO_TSA`, 1798 with
+both.** The suite and the fuzz harness also pass with freed memory poisoned and with bounds
+checks.
+
+- **Mutation-checked**: 168 mutations, 160 fail the suite. The audit report says why each of the
+  other eight passes.
+- The order index was killed at 260 moments of its rewrite and run on five disks too small for
+  it. Every store came back whole.
+- The PatraStore fuzz target bound all ten cells of a row to one buffer, so since 2.11.4 it had
+  tested less than it said. Each has its own now, and a quarter of the stores get the order
+  index.
+- Five new benches (46, was 41), all for the order index.
+
+### Changed: housekeeping
+
+- The roadmap's themes move one minor: Query is 2.16.0, and the next preimage change 2.19.0,
+  with two items from this audit.
+- ADR 0007 said two spellings of a number never straddle the digit cap. They can. Corrected.
+- The binary is 691,624 B (597,872 at 2.14.0).
+
 ## [2.14.0] - 2026-12-21
 
 **Hashing an entry no longer keeps any memory, and a request handler can read the patra store

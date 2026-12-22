@@ -130,8 +130,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   the canonical installer (`scripts/install.sh` via curl, or
   `cyriusly install <ver>` which calls it) is enough to change the
   toolchain.
-- Every toolchain bump needs a full test + fuzz + bench pass (1213
-  default / 1225 with `-D LIBRO_TPM` / 1263 with `-D LIBRO_TSA`, 15 fuzz targets, 41 benches
+- Every toolchain bump needs a full test + fuzz + bench pass (1736
+  default / 1748 with `-D LIBRO_TPM` / 1786 with `-D LIBRO_TSA`, 15 fuzz targets, 46 benches
   across three binaries) because codegen changes can surface subtle
   behavioral deltas. 2.1.0 jumped 5.4.7 → 5.10.34 in one step —
   pulled `secret var`, `getrandom`, `lib/ct.cyr`, `lib/keccak.cyr`,
@@ -153,8 +153,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
 - **Check capacity headroom, don't assume it.** `CYRIUS_STATS=1
   CYRIUS_DCE=1 cyrius build src/main.cyr <out>` reports `fn_table`,
   `identifiers`, `var_table` and `code_size` against their ceilings. At
-  2.14.0 libro is at `fn_table 3797 / 131072`, `identifiers 97637 /
-  8388608` and `var_table 1541 / 1048576`. This
+  2.15.0 libro is at `fn_table 3982 / 131072`, `identifiers 101206 /
+  8388608` and `var_table 1548 / 1048576`. This
   matters because 6.4.75 fixed a P0 where `fn_table` growth past 8192
   silently corrupted six fn-indexed side tables and the DCE `live[]`
   bitmap cleared only 1/4 its size — libro was never in range, but a
@@ -344,6 +344,21 @@ Two consequences worth keeping straight:
   (see the toolchain notes above) and the 6.4.75 `fn_table` / DCE P0 —
   neither of which libro was in range of, both verified rather than
   assumed.
+- **v2.8.11 / v2.8.12**: no new primitives, and the last two changes to
+  what is hashed. The entry preimage gained `hash_algorithm`, canonical
+  JSON became strict and normalizes strings and numbers, Merkle nodes got
+  the RFC 9162 `0x00` / `0x01` prefixes, and the tree-head signature covers
+  size, time and algorithm. Nothing written before 2.8.12 verifies after it.
+- **v2.10.3 → v2.11.3**: sigil 3.12.18 → 3.13.4 → 3.13.15, following the
+  version the pinned cyrius folds. 3.13.x changed the arity of the ML-DSA
+  sponge helpers, which broke a consumer that compiled both.
+- **v2.11.4**: sigil **3.14.9** (TPM held at 3.13.15), patra 1.17.3. A failed
+  random draw no longer makes a key, and an entry id never waits for one.
+- **v2.13.0**: the opt-in TSA check brings CMS, X.509, RSA and ECDSA from
+  sigil 3.14.8 (`[deps.sigil_tsa]`).
+- **v2.15.0**: no new primitives, no digest changed. `entry_verify` accepts
+  only what libro writes: algorithm `sha256`, a `prev_hash` that is empty or
+  a hash.
 
 ## Watch list (ecosystem)
 

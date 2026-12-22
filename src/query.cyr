@@ -147,6 +147,15 @@ var QUERY_TS_INVALID = 0 - 0x4000000000000000;
 #
 # In-tree entries always come from timestamp_rfc3339, which is well-formed —
 # that is why 521 tests never fed this anything it had not produced itself.
+fn _days_in_month(year, month) {
+    if (month == 2) {
+        if (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)) { return 29; }
+        return 28;
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) { return 30; }
+    return 31;
+}
+
 fn _query_parse_ts(ts) {
     if (ts == 0) { return QUERY_TS_INVALID; }
     if (str_len(ts) != 20) { return QUERY_TS_INVALID; }
@@ -168,7 +177,8 @@ fn _query_parse_ts(ts) {
     if (year < 0 || month < 0 || day < 0) { return QUERY_TS_INVALID; }
     if (hour < 0 || minute < 0 || second < 0) { return QUERY_TS_INVALID; }
     if (month < 1 || month > 12) { return QUERY_TS_INVALID; }
-    if (day < 1 || day > 31) { return QUERY_TS_INVALID; }
+    # 2.15.0: 31 February was accepted, and filtered as 3 March.
+    if (day < 1 || day > _days_in_month(year, month)) { return QUERY_TS_INVALID; }
     if (hour > 23 || minute > 59 || second > 60) { return QUERY_TS_INVALID; }
 
     # Convert to epoch seconds (days since epoch + time of day)

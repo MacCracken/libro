@@ -1,48 +1,98 @@
 # export.cyr — export audit entries as JSON Lines or CSV
 # Writes to a file descriptor (fd).
 
-# Append a single byte to a str_builder. Inlined variant of
-# str_builder_add_cstr for the hot per-character path in escape loops —
-# skips strlen + memcpy + the 2-byte scratch alloc that a cstr route
-# would pay per character.
-fn _sb_add_byte(sb, c) {
-    _sb_grow(sb, 1);
-    var buf = load64(sb);
-    var len = load64(sb + 8);
-    store8(buf + len, c);
-    store64(sb + 8, len + 1);
+# ================================================================
+# Writing (2.15.0)
+# ================================================================
+
+# Write all `n` bytes: 0, or -1. ⚠ A write may take fewer than it is given, and answers
+# a negative number on a full disk. No writer looked through 2.14.0, and each of them
+# answered 0 for records that were nowhere.
+fn _write_all(fd, buf, n) {
+    var off = 0;
+    while (off < n) {
+        var w = file_write(fd, buf + off, n - off);
+        if (w <= 0) { return -1; }
+        off += w;
+    }
     return 0;
+}
+
+# A string builder to build a line in and give back: it draws on the freelist, so a
+# writer keeps nothing.
+fn _sb_scratch_new() { return str_builder_new_a(fl_allocator()); }
+
+# What a builder holds so far, where it lies: valid until the next byte is added.
+fn _sb_data(sb) { return load64(sb); }
+fn _sb_len(sb) { return load64(sb + 8); }
+
+# One with room for `n` bytes: a builder on the freelist copies all it has each time it
+# grows, so a long text starts with about its size.
+fn _sb_scratch_sized(n) {
+    var sb = _sb_scratch_new();
+    _sb_grow(sb, n);
+    return sb;
+}
+
+fn _sb_scratch_free(sb) {
+    var buf = load64(sb);
+    # The first 64 bytes are part of the builder's own block.
+    if (buf != sb + 24) { fl_free(buf); }
+    fl_free(sb);
+    return 0;
+}
+
+# Write what the builder holds and empty it: 0, or -1.
+fn _sb_write(sb, fd) {
+    var r = _write_all(fd, load64(sb), load64(sb + 8));
+    store64(sb + 8, 0);
+    return r;
+}
+
+fn _sb_add_bytes(sb, p, n) {
+    var box[16];
+    return str_builder_add(sb, _str_box_into(&box, p, n));
+}
+
+fn _sb_uuid(sb, id) {
+    var buf[40];
+    return _sb_add_bytes(sb, &buf, uuid_format_into(id, &buf));
 }
 
 # ================================================================
 # JSON Lines export — one JSON object per line
 # ================================================================
 
+# 0, or -1 at the first write that fails: the file then ends there.
 fn export_jsonl(entries, fd) {
     var n = vec_len(entries);
+    var sb = _sb_scratch_new();
+    var r = 0;
     var i = 0;
-    while (i < n) {
-        var e = vec_get(entries, i);
-        _export_entry_json(e, fd);
-        file_write(fd, "\n", 1);
+    while (i < n && r == 0) {
+        _export_entry_json(sb, vec_get(entries, i));
+        str_builder_putc(sb, 10);
+        r = _sb_write(sb, fd);
         i += 1;
     }
-    return 0;
+    _sb_scratch_free(sb);
+    return r;
 }
 
-# Write a single entry as a JSON object
-fn _export_entry_json(e, fd) {
-    var sb = str_builder_new();
+# One entry as a JSON object. ⚠ For other programs: a byte that is not UTF-8 goes out as
+# U+FFFD, since a JSON reader refuses the file otherwise (RFC 8259, 8.1), so such an
+# entry's hash cannot be recomputed from its line. The log and chain_export keep it.
+fn _export_entry_json(sb, e) {
     str_builder_add_cstr(sb, "{\"id\":\"");
-    _sb_json_escape(sb, uuid_format(entry_id(e)));
+    _sb_uuid(sb, entry_id(e));
     str_builder_add_cstr(sb, "\",\"timestamp\":\"");
-    _sb_json_escape(sb, entry_timestamp(e));
+    _sb_json_text(sb, entry_timestamp(e));
     str_builder_add_cstr(sb, "\",\"severity\":\"");
     str_builder_add_cstr(sb, severity_as_str(entry_severity(e)));
     str_builder_add_cstr(sb, "\",\"source\":\"");
-    _sb_json_escape(sb, entry_source(e));
+    _sb_json_text(sb, entry_source(e));
     str_builder_add_cstr(sb, "\",\"action\":\"");
-    _sb_json_escape(sb, entry_action(e));
+    _sb_json_text(sb, entry_action(e));
     str_builder_add_cstr(sb, "\",\"details\":");
     # 2.8.11 — `details` is emitted as an escaped STRING, matching
     # _filestore_entry_json. It used to go out RAW into the JSON value
@@ -51,7 +101,7 @@ fn _export_entry_json(e, fd) {
     # unparseable line, and attacker-controlled details could inject sibling
     # keys — its own "hash" or "prev_hash" — into the exported record.
     str_builder_add_cstr(sb, "\"");
-    _sb_json_escape(sb, entry_details(e));
+    _sb_json_text(sb, entry_details(e));
     str_builder_add_cstr(sb, "\"");
     str_builder_add_cstr(sb, ",\"agent_id\":");
     var aid = entry_agent_id(e);
@@ -59,20 +109,40 @@ fn _export_entry_json(e, fd) {
         str_builder_add_cstr(sb, "null");
     } else {
         str_builder_add_cstr(sb, "\"");
-        _sb_json_escape(sb, aid);
+        _sb_json_text(sb, aid);
         str_builder_add_cstr(sb, "\"");
     }
     str_builder_add_cstr(sb, ",\"prev_hash\":\"");
-    _sb_json_escape(sb, entry_prev_hash(e));
+    _sb_json_text(sb, entry_prev_hash(e));
     str_builder_add_cstr(sb, "\",\"hash\":\"");
-    _sb_json_escape(sb, entry_hash(e));
+    _sb_json_text(sb, entry_hash(e));
     str_builder_add_cstr(sb, "\",\"hash_algorithm\":\"");
-    _sb_json_escape(sb, entry_hash_algorithm(e));
+    _sb_json_text(sb, entry_hash_algorithm(e));
     str_builder_add_cstr(sb, "\"}");
-
-    var s = str_builder_build(sb);
-    file_write(fd, str_data(s), str_len(s));
     return 0;
+}
+
+# _sb_json_escape, with U+FFFD in place of every byte that is not part of a UTF-8
+# character.
+fn _sb_json_text(sb, s) {
+    if (s == 0) { return 0; }
+    var d = str_data(s);
+    var n = str_len(s);
+    var box[16];
+    var from = 0;
+    var i = 0;
+    while (i < n) {
+        var k = _utf8_at(d, i, n);
+        if (k == 0) {
+            _sb_json_escape(sb, _str_box_into(&box, d + from, i - from));
+            str_builder_add_cstr(sb, "\xEF\xBF\xBD");
+            i += 1;
+            from = i;
+        } else {
+            i += k;
+        }
+    }
+    return _sb_json_escape(sb, _str_box_into(&box, d + from, n - from));
 }
 
 # Escape a Str for JSON (handle quotes and backslashes)
@@ -92,11 +162,11 @@ fn _sb_pct_encode(sb, s, delim) {
     while (i < n) {
         var c = load8(d + i) & 0xFF;
         if (c == 37 || c == delim || c < 32) {
-            _sb_add_byte(sb, 37);
-            _sb_add_byte(sb, _sb_hex_nibble_char((c >> 4) & 0xF));
-            _sb_add_byte(sb, _sb_hex_nibble_char(c & 0xF));
+            str_builder_putc(sb, 37);
+            str_builder_putc(sb, _sb_hex_nibble_char((c >> 4) & 0xF));
+            str_builder_putc(sb, _sb_hex_nibble_char(c & 0xF));
         } else {
-            _sb_add_byte(sb, c);
+            str_builder_putc(sb, c);
         }
         i += 1;
     }
@@ -105,12 +175,24 @@ fn _sb_pct_encode(sb, s, delim) {
 
 fn _sb_pct_encode_cstr(sb, cstr, delim) {
     if (cstr == 0) { return 0; }
-    return _sb_pct_encode(sb, str_new(cstr, strlen(cstr)), delim);
+    var box[16];
+    return _sb_pct_encode(sb, _str_box_into(&box, cstr, strlen(cstr)), delim);
 }
 
 fn _sb_hex_nibble_char(v) {
     if (v < 10) { return 48 + v; }
     return 87 + v;
+}
+
+# 1 when none of the eight bytes in `w` needs escaping. Subtracting borrows into the
+# next byte only from one that does, so the answer for all eight is exact.
+fn _js_plain8(w) {
+    var ones = 0x0101010101010101;
+    var low = w - ones * 32;
+    var quote = (w ^ (ones * 34)) - ones;
+    var slash = (w ^ (ones * 92)) - ones;
+    if (((low | quote | slash) & ~w & (ones * 128)) == 0) { return 1; }
+    return 0;
 }
 
 # RFC 8259 §7 string escaping.
@@ -137,12 +219,17 @@ fn _sb_json_escape(sb, s) {
         var run = i;
         var stop = 0;
         while (run < slen && stop == 0) {
-            var rc = load8(data + run) & 0xFF;
-            if (rc == 34 || rc == 92 || rc < 32) { stop = 1; }
-            else { run += 1; }
+            # Eight at a time where they lie aligned (2.15.0): none of them below 32, a
+            # quote or a backslash. A byte of 128 or more has its top bit masked off.
+            while (((data + run) & 7) == 0 && run + 8 <= slen && _js_plain8(load64(data + run)) == 1) { run += 8; }
+            if (run < slen) {
+                var rc = load8(data + run) & 0xFF;
+                if (rc == 34 || rc == 92 || rc < 32) { stop = 1; }
+                else { run += 1; }
+            }
         }
         if (run > i) {
-            str_builder_add(sb, str_new(data + i, run - i));
+            _sb_add_bytes(sb, data + i, run - i);
             i = run;
         }
         if (i >= slen) { return 0; }
@@ -157,8 +244,8 @@ fn _sb_json_escape(sb, s) {
         elif (c == 12)    { str_builder_add_cstr(sb, "\\f"); }
         else {
             str_builder_add_cstr(sb, "\\u00");
-            _sb_add_byte(sb, _sb_hex_nibble_char((c >> 4) & 0xF));
-            _sb_add_byte(sb, _sb_hex_nibble_char(c & 0xF));
+            str_builder_putc(sb, _sb_hex_nibble_char((c >> 4) & 0xF));
+            str_builder_putc(sb, _sb_hex_nibble_char(c & 0xF));
         }
         i += 1;
     }
@@ -171,72 +258,49 @@ fn _sb_json_escape(sb, s) {
 
 var _csv_header = "id,timestamp,severity,source,action,details,agent_id,prev_hash,hash\n";
 
+# 0, or -1 at the first write that fails: the file then ends there.
 fn export_csv(entries, fd) {
-    file_write(fd, _csv_header, strlen(_csv_header));
-
     var n = vec_len(entries);
+    var sb = _sb_scratch_new();
+    str_builder_add_cstr(sb, _csv_header);
+    var r = _sb_write(sb, fd);
     var i = 0;
-    while (i < n) {
-        var e = vec_get(entries, i);
-        _export_entry_csv(e, fd);
+    while (i < n && r == 0) {
+        _export_entry_csv(sb, vec_get(entries, i));
+        r = _sb_write(sb, fd);
         i += 1;
     }
-    return 0;
+    _sb_scratch_free(sb);
+    return r;
 }
 
-fn _export_entry_csv(e, fd) {
-    var sb = str_builder_new();
-
-    # id
-    _sb_json_escape(sb, uuid_format(entry_id(e)));
-    str_builder_add_cstr(sb, ",");
-
-    # timestamp
-    _sb_json_escape(sb, entry_timestamp(e));
-    str_builder_add_cstr(sb, ",");
-
-    # severity
+fn _export_entry_csv(sb, e) {
+    _sb_uuid(sb, entry_id(e));
+    str_builder_putc(sb, 44);
+    _sb_csv_field(sb, entry_timestamp(e));
+    str_builder_putc(sb, 44);
     str_builder_add_cstr(sb, severity_as_str(entry_severity(e)));
-    str_builder_add_cstr(sb, ",");
-
-    # source (escaped)
+    str_builder_putc(sb, 44);
     _sb_csv_field(sb, entry_source(e));
-    str_builder_add_cstr(sb, ",");
-
-    # action (escaped)
+    str_builder_putc(sb, 44);
     _sb_csv_field(sb, entry_action(e));
-    str_builder_add_cstr(sb, ",");
-
-    # details (escaped)
+    str_builder_putc(sb, 44);
     _sb_csv_field(sb, entry_details(e));
-    str_builder_add_cstr(sb, ",");
-
-    # agent_id (escaped, empty if none)
-    var aid = entry_agent_id(e);
-    if (aid == 0) {
-        # empty field
-    } else {
-        _sb_csv_field(sb, aid);
-    }
-    str_builder_add_cstr(sb, ",");
-
-    # prev_hash
-    _sb_json_escape(sb, entry_prev_hash(e));
-    str_builder_add_cstr(sb, ",");
-
-    # hash
-    _sb_json_escape(sb, entry_hash(e));
-    str_builder_add_cstr(sb, "\n");
-
-    var s = str_builder_build(sb);
-    file_write(fd, str_data(s), str_len(s));
+    str_builder_putc(sb, 44);
+    _sb_csv_field(sb, entry_agent_id(e));      # empty if none
+    str_builder_putc(sb, 44);
+    _sb_csv_field(sb, entry_prev_hash(e));
+    str_builder_putc(sb, 44);
+    _sb_csv_field(sb, entry_hash(e));
+    str_builder_putc(sb, 10);
     return 0;
 }
 
-# CSV field escaping: wrap in quotes if field contains comma, quote, or newline.
-# Double all internal quotes. Single scan to decide quoting; on the escape path,
-# one pre-grown buffer + direct byte writes (no per-char fn calls).
+# CSV field escaping: wrap in quotes if field contains comma, quote, newline or, since
+# 2.15.0, a carriage return (RFC 4180, 2.6), which a reader takes for the end of the row.
+# Double all internal quotes.
 fn _sb_csv_field(sb, s) {
+    if (s == 0) { return 0; }
     var data = str_data(s);
     var slen = str_len(s);
 
@@ -244,7 +308,7 @@ fn _sb_csv_field(sb, s) {
     var i = 0;
     while (i < slen) {
         var c = load8(data + i) & 0xFF;
-        if (c == 44 || c == 34 || c == 10) { needs_quote = 1; i = slen; }
+        if (c == 44 || c == 34 || c == 10 || c == 13) { needs_quote = 1; i = slen; }
         i += 1;
     }
 
@@ -253,25 +317,14 @@ fn _sb_csv_field(sb, s) {
         return 0;
     }
 
-    # Worst case: every byte is a quote → doubled. +2 for surrounding quotes.
-    _sb_grow(sb, slen * 2 + 2);
-    var buf = load64(sb);
-    var out = load64(sb + 8);
-    store8(buf + out, 34);
-    out += 1;
+    str_builder_putc(sb, 34);
     i = 0;
     while (i < slen) {
-        var c = load8(data + i) & 0xFF;
-        store8(buf + out, c);
-        out += 1;
-        if (c == 34) {
-            store8(buf + out, 34);
-            out += 1;
-        }
+        var q = load8(data + i) & 0xFF;
+        if (q == 34) { str_builder_putc(sb, 34); }
+        str_builder_putc(sb, q);
         i += 1;
     }
-    store8(buf + out, 34);
-    out += 1;
-    store64(sb + 8, out);
+    str_builder_putc(sb, 34);
     return 0;
 }

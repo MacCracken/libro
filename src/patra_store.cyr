@@ -16,15 +16,41 @@
 # ================================================================
 # PatraStore — internal-only accessors (underscore-prefixed type name
 # keeps the generated fns out of the public surface).
-#   _patrastore_db, _patrastore_inited, _patrastore_select_stmt,
-#   _patrastore_count_stmt (+ _set_ setters)
+#   _patrastore_db, _patrastore_inited, _patrastore_in_tx,
+#   _patrastore_ordered, _patrastore_lock (+ _set_ setters)
 #
-# select_stmt / count_stmt are always 0. They held prepared statements
-# until 2.8.9; see `_patrastore_prepare_stmts` for why they no longer do.
-# The slots stay so the layout does not move.
+# in_tx: 1 between patrastore_begin and its commit or rollback. ordered: 1 once
+# audit_entries is known to have its `seq` column (see "Order index").
+#
+# lock (2.15.0): one handle may be shared by threads. patra's may not: its reads take no
+# lock against a write on the same handle, and nothing inside a transaction takes one.
+# Through 2.14.0 a thread reading while another appended lost rows, and sometimes the
+# file. So every public function holds `lock` while patra works, and a function whose
+# name starts with _ps_ expects it held, unless it says that it takes it. ⚠ Never hold
+# it over a caller's code: a visitor of patrastore_each may use the store.
+#
+# ⚠ A transaction is the handle's, not the thread's. What another thread appends between
+# patrastore_begin and patrastore_rollback is undone with the rest, though its append
+# answered PATRA_OK. Give a thread that needs its own transaction its own handle.
+#
+# ⚠ Never keep a prepared statement here. patra's SQL parse scratch is per-thread,
+# so one prepared on the opening thread and run on another crashes the process, as
+# it did from 2.4.0 to 2.8.8. Every call parses on the thread that makes it.
 # ================================================================
 #derive(accessors)
-struct _patrastore { db; inited; select_stmt; count_stmt; }
+struct _patrastore { db; inited; in_tx; ordered; lock; }
+
+fn _ps_lock(s) { return mutex_lock(load64(s + 32)); }
+
+fn _ps_unlock(s) { return mutex_unlock(load64(s + 32)); }
+
+# `sql` as a result set the caller frees, or 0. Takes the lock.
+fn _ps_select(s, sql) {
+    _ps_lock(s);
+    var rs = patra_query(load64(s), sql);
+    _ps_unlock(s);
+    return rs;
+}
 
 # 1 once `patra_init()` has run in this process, else 0.
 #
@@ -62,12 +88,13 @@ fn patrastore_open(path) {
     }
     # Allocated only once the database is open. Through 2.10.7 the handle was
     # allocated first, and a failed patra_open leaked it.
-    var s = fl_alloc(32);
+    var s = fl_alloc(40);
     store64(s, db);
     store64(s + 8, 0);
     store64(s + 16, 0);
     store64(s + 24, 0);
-    _patrastore_ensure_table(s);
+    store64(s + 32, mutex_new());
+    if (load64(s + 32) != 0) { _patrastore_ensure_table(s); }
     if (load64(s + 8) != 1) {
         # No audit_entries table and none could be created. Through 2.10.7
         # this returned the handle anyway: every append failed, and every load
@@ -77,19 +104,18 @@ fn patrastore_open(path) {
         fl_free(s);
         return 0;
     }
-    _patrastore_prepare_stmts(s);
     return s;
 }
 
+# PATRA_OK, or the PATRA_ERR_* code of the first write that did not reach the disk: under
+# PATRA_SYNC_BATCH this is where the last ones are synced. The store is closed either
+# way. Through 2.14.0 it always answered 0.
 fn patrastore_close(s) {
     if (s == 0) { return 0; }
-    # Finalize prepared statements before closing the db. Safe on 0
-    # — patra_finalize is a no-op for a null stmt handle.
-    patra_finalize(load64(s + 16));
-    patra_finalize(load64(s + 24));
-    patra_close(load64(s));
+    var r = patra_close(load64(s));
+    if (r != PATRA_OK) { sakshi_error("patrastore: close could not sync", 32); }
     fl_free(s);
-    return 0;
+    return r;
 }
 
 # ================================================================
@@ -107,21 +133,15 @@ fn _ps_build_create_sql() {
 fn _patrastore_ensure_table(s) {
     if (load64(s + 8) == 1) { return 0; }
     var db = load64(s);
-    var r = patra_exec(db, _ps_build_create_sql());
-    if (r == PATRA_OK || r == PATRA_ERR_EXISTS) {
-        store64(s + 8, 1);
-        return 0;
-    }
-    # Any other answer does not prove the table is missing. Through patra
-    # 1.16.0 a full database answered PATRA_ERR_FULL with audit_entries already
-    # there (1.16.1 checks the name first). An autocommit statement whose sync
-    # fails answers PATRA_ERR_IO and has still been applied (1.16.2). So ask the
-    # table itself; patrastore_open refuses the store only when it is absent.
-    var rs = patra_query(db, _ps_count_sql);
-    if (rs != 0) {
-        patra_result_free(rs);
-        store64(s + 8, 1);
-    }
+    patra_exec(db, _ps_build_create_sql());
+    # The answer does not decide. A failure does not prove the table is missing: through
+    # patra 1.16.0 a full database answered PATRA_ERR_FULL with audit_entries already
+    # there (1.16.1 checks the name first), and an autocommit statement whose sync fails
+    # answers PATRA_ERR_IO and has still been applied (1.16.2). And a table of that name
+    # need not be libro's: rows are read by position, and a load from one with other
+    # columns crashed (2.15.0). So the table itself is asked, and patrastore_open refuses
+    # a store without libro's ten columns.
+    if (_ps_table_kind(db, _ps_shape_sql) != 0) { store64(s + 8, 1); }
     return 0;
 }
 
@@ -141,48 +161,369 @@ fn _patrastore_ensure_table(s) {
 # Idempotent — PATRA_ERR_EXISTS on a second call is fine.
 fn patrastore_create_source_index(s) {
     if (s == 0) { return PATRA_ERR_IO; }
-    return patra_exec(load64(s), "CREATE INDEX ON audit_entries (src)");
+    _ps_lock(s);
+    var r = patra_exec(load64(s), "CREATE INDEX ON audit_entries (src)");
+    _ps_unlock(s);
+    return r;
 }
 
 # ================================================================
-# Prepared statements (2.4.0)
+# Order index (2.15.0)
+# ================================================================
+#
+# An opt-in `seq INT AUTOINCREMENT` column with an index: 1 for the first entry, 2
+# for the next. patra assigns it inside the INSERT, under the lock, so appends from
+# several processes cannot take one number twice. With it a page, the newest entry
+# and a walk are found by number. Without it patra can only read from the start.
+#
+# ⚠ THE NUMBERS ARE A SHORTCUT, NEVER EVIDENCE. No hash covers them, so whoever can
+# edit the file can change them, or the index over them. A walk takes its length from
+# the table, not from the index, and checks that the rows it gets carry exactly the
+# numbers it asked for. If the numbers do not add up before it starts, it reads as a
+# store without the column does; if that shows part-way, it stops with an error. It
+# never leaves out an entry the table held when it began and calls that the end. A
+# PAGE promises less: edited numbers can put the wrong entries on one. And a number
+# edited to the largest there is stops the log: patra has none left for the next entry,
+# and every append answers PATRA_ERR_FULL.
+#
+# ⚠ The index is a NAMED one, and has to be. patrastore_create_source_index sets the
+# table's one unnamed index, replacing what was there; and a patra before 1.17.0
+# refuses a file with a named index, where it would otherwise write rows the index
+# never hears of. Without an index patra reads the whole table to number each row.
+
+# Rows a read takes at a time. patra uses an index for a range under 1,024 rows.
+var _PS_WINDOW = 256;
+
+fn _ps_ordered(s) {
+    _ps_lock(s);
+    var r = _ps_has_seq(s);
+    _ps_unlock(s);
+    return r;
+}
+
+# 1 when audit_entries has the column. A yes is kept: libro never removes it. A no is
+# asked again, because another process may add it.
+fn _ps_has_seq(s) {
+    if (load64(s + 24) == 1) { return 1; }
+    if (_ps_table_kind(load64(s), _ps_shape_sql) != 2) { return 0; }
+    store64(s + 24, 1);
+    return 1;
+}
+
+var _ps_shape_sql = "SELECT * FROM audit_entries LIMIT 0";
+
+# The table `sql` selects from: 1 for libro's ten columns, 2 with `seq` after them, 3 with
+# something else after them; 0 for any other table, or one that cannot be read.
+fn _ps_table_kind(db, sql) {
+    var rs = patra_query(db, sql);
+    if (rs == 0) { return 0; }
+    var kind = 1;
+    var cols = patra_result_cols(rs);
+    if (cols < 10) { kind = 0; }
+    var i = 0;
+    while (i < 10 && kind == 1) {
+        if (streq(patra_result_col_name(rs, i), _ps_col_name(i)) == 0) { kind = 0; }
+        if (patra_result_col_type(rs, i) != COL_STR) { kind = 0; }
+        i += 1;
+    }
+    if (kind == 1 && cols > 10) {
+        kind = 3;
+        if (streq(patra_result_col_name(rs, 10), "seq") == 1 && patra_result_col_type(rs, 10) == COL_INT) {
+            kind = 2;
+        }
+    }
+    patra_result_free(rs);
+    return kind;
+}
+
+fn _ps_col_name(i) {
+    if (i == 0) { return "id"; }
+    if (i == 1) { return "ts"; }
+    if (i == 2) { return "sev"; }
+    if (i == 3) { return "src"; }
+    if (i == 4) { return "act"; }
+    if (i == 5) { return "det"; }
+    if (i == 6) { return "aid"; }
+    if (i == 7) { return "phash"; }
+    if (i == 8) { return "hash"; }
+    return "halg";
+}
+
+# The largest number in the column, 0 for an empty table, -1 when it cannot be read.
+fn _ps_last_seq(db) {
+    var rs = patra_query(db, "SELECT seq FROM audit_entries ORDER BY seq DESC LIMIT 1");
+    if (rs == 0) { return 0 - 1; }
+    var n = 0;
+    if (patra_result_count(rs) == 1) { n = patra_result_get_int(rs, 0, 0); }
+    patra_result_free(rs);
+    if (n < 0) { n = 0; }
+    return n;
+}
+
+# Entries `at` to `at + n - 1`, from 0, as a result set the caller frees; or 0 when
+# it cannot be read or does not hold exactly those numbers, in order.
+fn _ps_window(db, at, n) {
+    var st = patra_prepare(db, "SELECT * FROM audit_entries WHERE seq >= ? AND seq <= ? ORDER BY seq");
+    if (st == 0) { return 0; }
+    patra_bind_int(st, 0, at + 1);
+    patra_bind_int(st, 1, at + n);
+    var rs = patra_query_prepared(db, st);
+    patra_finalize(st);
+    if (rs == 0) { return 0; }
+    var good = 1;
+    if (patra_result_count(rs) != n) { good = 0; }
+    var i = 0;
+    while (i < n && good == 1) {
+        if (patra_result_get_int(rs, i, 10) != at + 1 + i) { good = 0; }
+        i += 1;
+    }
+    if (good == 1) { return rs; }
+    patra_result_free(rs);
+    return 0;
+}
+
+# How many entries a walk by number hands out, when that is every row the table holds;
+# 0 when the store has no column, is empty, or its numbers do not add up. Rows appended
+# after the count have larger numbers and are not in it.
+fn _ps_countable(s) {
+    if (_ps_has_seq(s) == 0) { return 0; }
+    var db = load64(s);
+    # This count reads the table's pages, so an index that hides rows cannot lower it.
+    var n = _ps_count(db, _ps_count_sql, 0);
+    if (n < 1) { return 0; }
+    var last = _ps_last_seq(db);
+    if (last == n) { return n; }
+    # The largest number is not the count. Above it, entries were appended since, which
+    # is fine, or numbers are missing, which is not. Below it, one is there twice.
+    if (last > n) {
+        if (_ps_count(db, "SELECT COUNT(*) FROM audit_entries WHERE seq <= ?", n) == n) { return n; }
+    }
+    sakshi_warn("patrastore: seq does not match the rows", 39);
+    return 0;
+}
+
+# The one integer `sql` selects, with `arg` bound to its placeholder if it has one, or
+# -1 when it cannot be read.
+fn _ps_count(db, sql, arg) {
+    var st = patra_prepare(db, sql);
+    if (st == 0) { return 0 - 1; }
+    patra_bind_int(st, 0, arg);
+    return _ps_one_int(db, st);
+}
+
+# The one integer the prepared `st` selects, or -1. Finalizes it.
+fn _ps_one_int(db, st) {
+    var rs = patra_query_prepared(db, st);
+    patra_finalize(st);
+    if (rs == 0) { return 0 - 1; }
+    var n = patra_result_get_int(rs, 0, 0);
+    patra_result_free(rs);
+    return n;
+}
+
+# A page by number, as patrastore_load_page_a returns it; or 0 when the numbers do
+# not account for every row of it.
+fn _ps_page_ordered(a, db, offset, limit) {
+    var end = _ps_last_seq(db);
+    if (end < 1) { return 0; }
+    if (end > offset + limit) { end = offset + limit; }
+    var out = vec_new_a(a);
+    if (out == 0) { return _ps_refused(); }
+    var at = offset;
+    while (at < end) {
+        var n = end - at;
+        if (n > _PS_WINDOW) { n = _PS_WINDOW; }
+        var rs = _ps_window(db, at, n);
+        if (rs == 0) { return 0; }
+        var r = _ps_copy_rows(a, out, rs, 0, n, 0);
+        patra_result_free(rs);
+        if (r != 0) { return _ps_refused(); }
+        at += n;
+    }
+    return out;
+}
+
+# Where the next entry will go: the number of entries in the store, or -1 when it
+# cannot be read. With the order index this reads one entry, where patrastore_len
+# reads every row. ⚠ They differ when something other than libro has removed rows:
+# this still counts them.
+fn patrastore_end(s) {
+    if (s == 0) { return 0 - 1; }
+    _ps_lock(s);
+    var n = 0;
+    if (_ps_has_seq(s) == 1) { n = _ps_last_seq(load64(s)); }
+    # No number: no column, no entries, or a column that never numbered them.
+    if (n == 0) { n = _ps_count(load64(s), _ps_count_sql, 0); }
+    _ps_unlock(s);
+    return n;
+}
+
+# 1 when the store holds the entry `e`, found by its hash; 0 when it does not; -1 when it
+# cannot be read. It reads every row. For after an append that failed, to know whether to
+# chain_rewind: see patrastore_append.
+fn patrastore_has(s, e) {
+    if (s == 0 || e == 0) { return 0 - 1; }
+    var h = _ps_text(entry_hash(e));
+    _ps_lock(s);
+    var n = 0 - 1;
+    var st = patra_prepare(load64(s), "SELECT COUNT(*) FROM audit_entries WHERE hash = ?");
+    if (st != 0) {
+        patra_bind_text(st, 0, str_data(h), str_len(h));
+        n = _ps_one_int(load64(s), st);
+    }
+    _ps_unlock(s);
+    if (n > 1) { n = 1; }
+    return n;
+}
+
+# Give the store its order index. Call it after opening: on a store that has one it
+# costs three short statements. PATRA_OK, or a PATRA_ERR_* code, and then the store is
+# as it was; PATRA_ERR_COLCOUNT for a table with a column of somebody else's.
+#
+# A store that holds entries is copied into a table with the column, checked against
+# the old one cell by cell, and switched, all in one transaction: a crash or a full
+# disk leaves the old table. Other threads and processes wait. It holds 2,560 bytes of memory a
+# row and needs room in the file for a second copy, which later appends then use.
+# 20,000 entries take about a second.
+#
+# ⚠ ONE WAY. A libro before 2.15.0 can read the store but not append to it
+# (PATRA_ERR_COLCOUNT), and one before 2.11.4 cannot open it.
+#
+# ⚠ An index from patrastore_create_source_index does not come along: call that
+# again after this. Refused with PATRA_ERR_PARAM between patrastore_begin and its
+# commit or rollback, which this would end.
+fn patrastore_create_order_index(s) {
+    if (s == 0) { return PATRA_ERR_IO; }
+    _ps_lock(s);
+    var r = _ps_order(s);
+    _ps_unlock(s);
+    return r;
+}
+
+fn _ps_order(s) {
+    if (load64(s + 16) == 1) {
+        sakshi_error("patrastore: order index inside a transaction", 44);
+        return PATRA_ERR_PARAM;
+    }
+    var db = load64(s);
+    if (_ps_has_seq(s) == 0) {
+        var b = patra_begin(db);
+        if (b != PATRA_OK) { return b; }
+        var r = PATRA_OK;
+        # Asked again under the lock: another process may have done it by now.
+        var kind = _ps_table_kind(db, _ps_shape_sql);
+        if (kind == 0 || kind == 3) { r = PATRA_ERR_COLCOUNT; }
+        if (kind == 1) { r = _ps_reorder(db); }
+        if (r != PATRA_OK) {
+            sakshi_error("patrastore: order index not created", 35);
+            patra_rollback(db);
+            return r;
+        }
+        r = patra_commit(db);
+        if (r != PATRA_OK) { return r; }
+        store64(s + 24, 1);
+    }
+    if (_ps_last_seq(db) < 1) {
+        # No entries yet, or somebody's own `seq`, which patra does not count up.
+        if (_ps_count(db, _ps_count_sql, 0) != 0) {
+            sakshi_error("patrastore: the seq column holds no numbers", 43);
+            return PATRA_ERR_COLCOUNT;
+        }
+    }
+    var x = patra_exec(db, "CREATE INDEX audit_seq ON audit_entries (seq)");
+    if (x != PATRA_OK && x != PATRA_ERR_EXISTS) { return x; }
+    # The old table, or one that a crash after the switch left. Its rows are all in
+    # audit_entries by now.
+    if (_ps_table_kind(db, "SELECT * FROM libro_unordered LIMIT 0") == 1) {
+        if (patra_exec(db, "DROP TABLE libro_unordered") != PATRA_OK) {
+            sakshi_warn("patrastore: old table not dropped yet", 37);
+        }
+    }
+    return PATRA_OK;
+}
+
+# Copy audit_entries into a table with the column and swap the two. Inside a
+# transaction, which the caller rolls back on anything but PATRA_OK.
+fn _ps_reorder(db) {
+    var rs = patra_query(db, _ps_select_sql);
+    if (rs == 0) { return PATRA_ERR_IO; }
+    var r = patra_exec(db, "CREATE TABLE libro_ordering (id STR, ts STR, sev STR, src STR, act STR,"
+      + " det STR, aid STR, phash STR, hash STR, halg STR, seq INT AUTOINCREMENT)");
+    if (r == PATRA_OK) { r = patra_exec(db, "CREATE INDEX audit_seq ON libro_ordering (seq)"); }
+    if (r == PATRA_OK) { r = _ps_copy_cells(db, rs); }
+    if (r == PATRA_OK) { r = patra_exec(db, "ALTER TABLE audit_entries RENAME TO libro_unordered"); }
+    if (r == PATRA_OK) { r = patra_exec(db, "ALTER TABLE libro_ordering RENAME TO audit_entries"); }
+    if (r == PATRA_OK) {
+        if (_ps_same_cells(db, rs) == 0) { r = PATRA_ERR_IO; }
+    }
+    patra_result_free(rs);
+    return r;
+}
+
+# Insert every row of `rs` into libro_ordering, byte for byte: a value libro would
+# not have written is evidence too.
+fn _ps_copy_cells(db, rs) {
+    var st = patra_prepare(db, "INSERT INTO libro_ordering (id, ts, sev, src, act, det, aid, phash, hash, halg)"
+      + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    if (st == 0) { return PATRA_ERR_IO; }
+    var n = patra_result_count(rs);
+    var r = PATRA_OK;
+    var i = 0;
+    while (i < n && r == PATRA_OK) {
+        var c = 0;
+        while (c < 10) {
+            patra_bind_text(st, c, patra_result_get_str(rs, i, c), patra_result_get_str_len(rs, i, c));
+            c += 1;
+        }
+        r = patra_exec_prepared(db, st);
+        i += 1;
+    }
+    patra_finalize(st);
+    return r;
+}
+
+# 1 when audit_entries holds the rows of `rs`, in order, numbered from 1.
+fn _ps_same_cells(db, rs) {
+    var total = patra_result_count(rs);
+    if (_ps_last_seq(db) != total) { return 0; }
+    var at = 0;
+    while (at < total) {
+        var n = total - at;
+        if (n > _PS_WINDOW) { n = _PS_WINDOW; }
+        var got = _ps_window(db, at, n);
+        if (got == 0) { return 0; }
+        var same = 1;
+        var i = 0;
+        while (i < n * 10) {
+            var row = i / 10;
+            var c = i % 10;
+            var len = patra_result_get_str_len(rs, at + row, c);
+            if (patra_result_get_str_len(got, row, c) != len) { same = 0; }
+            elif (memeq(patra_result_get_str(got, row, c), patra_result_get_str(rs, at + row, c), len) == 0) {
+                same = 0;
+            }
+            i += 1;
+        }
+        patra_result_free(got);
+        if (same == 0) { return 0; }
+        at += n;
+    }
+    return 1;
+}
+
+# ================================================================
+# SQL shared by the reads and the append
 # ================================================================
 
-# Constant SQL for the two read paths. ⚠ These are NOT prepared once per open
-# any more (2.8.9): a cached statement executed on another thread crashes the
-# process, because patra's SQL parse scratch is per-thread. Each call parses on
-# the thread that makes it. See `_patrastore_prepare_stmts`.
 var _ps_select_sql = "SELECT * FROM audit_entries";
 var _ps_count_sql = "SELECT COUNT(*) FROM audit_entries";
 
-# ⚠ **Deliberately no longer prepares anything — see 2.8.9.**
-#
-# Caching a prepared statement in the store and reusing it from another thread
-# CRASHES THE PROCESS. patra's SQL parse scratch is per-thread — `patra_init`'s
-# own comment says so: *"Install this (main/foreign) thread's TLS block so the
-# per-thread SQL parse scratch (sql.cyr) resolves."* A statement parsed on the
-# opening thread reaches into TLS belonging to that thread; executing it on
-# another dereferences scratch that is not there.
-#
-# Reproduced minimally: open a store on the main thread, append an entry, then
-# call `patrastore_len` from a `thread_create` worker. The main-thread call
-# returns correctly; the worker dies. No diagnostic, no error return.
-#
-# Any threaded consumer hits this, and a server is the obvious consumer for a
-# durable audit trail — Agnostic's first HTTP request to an endpoint that read
-# the store took the whole server down while every other route kept working,
-# which is a very indirect path back to this cause.
-#
-# The slots stay in the struct at 0 so the layout and the raw-offset allowlist
-# are unchanged. `patrastore_len` / `patrastore_load_all` already had a
-# `stmt == 0` fallback to `patra_query`, which parses on the CALLING thread;
-# that path is now the only one. The lost amortisation is negligible — both
-# statements front a full-table read that dominates the parse.
-fn _patrastore_prepare_stmts(s) {
-    store64(s + 16, 0);
-    store64(s + 24, 0);
-    return 0;
-}
+# Unnamed values must match the table's columns one for one. A table with `seq` takes the
+# second form, and patra numbers a row whose AUTOINCREMENT column is left out; it works
+# for both, and costs every append 2 us more.
+var _ps_insert_sql = "INSERT INTO audit_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+var _ps_insert_named_sql = "INSERT INTO audit_entries (id, ts, sev, src, act, det, aid, phash, hash, halg)"
+    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 # ================================================================
 # Sync-mode controls (2.4.0 — patra 1.8.0 group commit)
@@ -197,7 +538,10 @@ fn _patrastore_prepare_stmts(s) {
 
 fn patrastore_set_sync_mode(s, mode) {
     if (s == 0) { return PATRA_ERR_IO; }
-    return patra_set_sync_mode(load64(s), mode);
+    _ps_lock(s);
+    var r = patra_set_sync_mode(load64(s), mode);
+    _ps_unlock(s);
+    return r;
 }
 
 fn patrastore_get_sync_mode(s) {
@@ -207,7 +551,10 @@ fn patrastore_get_sync_mode(s) {
 
 fn patrastore_flush(s) {
     if (s == 0) { return 0; }
-    return patra_flush(load64(s));
+    _ps_lock(s);
+    var r = patra_flush(load64(s));
+    _ps_unlock(s);
+    return r;
 }
 
 # ================================================================
@@ -246,9 +593,47 @@ fn _ps_field_too_long(fname, fnlen, len): i64 {
     return 0;
 }
 
+# A field that was never set hashes as an empty one, and is stored as one.
+fn _ps_text(s) {
+    if (s == 0) { return libro_empty_str(); }
+    return s;
+}
+
+# PATRA_OK, or a PATRA_ERR_* code.
+#
+# ⚠ PATRA_ERR_IO does not say that the entry is not stored. When the row is written and
+# the sync that makes it durable fails, patra answers that and the row is there. Any other
+# code means it is not. So, before putting the chain back:
+#
+#     if (patrastore_append(s, e) != PATRA_OK && patrastore_has(s, e) == 0) { chain_rewind(c, e); }
+#
+# Rewound over an entry that is there, the chain forks: the next one links past it, and
+# the store never verifies again.
 fn patrastore_append(s, e) {
     sakshi_debug("patrastore: append", 18);
-    if (s == 0) { return PATRA_ERR_IO; }
+    if (s == 0 || e == 0) { return PATRA_ERR_IO; }
+    _ps_lock(s);
+    var r = _ps_put(s, e);
+    _ps_unlock(s);
+    return r;
+}
+
+fn _ps_put(s, e) {
+    if (load64(s + 24) == 1) { return _ps_append(s, e, _ps_insert_named_sql); }
+    var r = _ps_append(s, e, _ps_insert_sql);
+    # The table has a column more than libro's ten: `seq`, which another handle may have
+    # added since this one opened, or somebody's own.
+    if (r != PATRA_ERR_COLCOUNT) { return r; }
+    _ps_has_seq(s);
+    return _ps_append(s, e, _ps_insert_named_sql);
+}
+
+fn _ps_append(s, e, sql) {
+    # It would never verify again (2.15.0).
+    if (_entry_sound(e) == 0) {
+        sakshi_error("patrastore: append rejected, entry not stored", 45);
+        return PATRA_ERR_PARAM;
+    }
     var db = load64(s);
 
     # Entry fields as locals. The 1.0.x era held these in globals because
@@ -263,11 +648,11 @@ fn patrastore_append(s, e) {
     # kept.
     var idbuf[40];
     var idlen = uuid_format_into(entry_id(e), &idbuf);
-    var ts = entry_timestamp(e);
+    var ts = _ps_text(entry_timestamp(e));
     var sev = severity_as_str(entry_severity(e));
-    var src = entry_source(e);
-    var act = entry_action(e);
-    var det = entry_details(e);
+    var src = _ps_text(entry_source(e));
+    var act = _ps_text(entry_action(e));
+    var det = _ps_text(entry_details(e));
     var aid = entry_agent_id(e);
     var aid_p = "";
     var aid_n = 0;
@@ -275,9 +660,9 @@ fn patrastore_append(s, e) {
         aid_p = str_data(aid);
         aid_n = str_len(aid);
     }
-    var ph = entry_prev_hash(e);
-    var hash = entry_hash(e);
-    var halg = entry_hash_algorithm(e);
+    var ph = _ps_text(entry_prev_hash(e));
+    var hash = _ps_text(entry_hash(e));
+    var halg = _ps_text(entry_hash_algorithm(e));
 
     # Bound INSERT via a patra prepared statement: each value passes as (ptr, len)
     # and is stored as bytes, never reparsed as SQL — so a single quote or any
@@ -306,7 +691,7 @@ fn patrastore_append(s, e) {
         return PATRA_ERR_ROWSZ;
     }
 
-    var st = patra_prepare(db, "INSERT INTO audit_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    var st = patra_prepare(db, sql);
     if (st == 0) {
         sakshi_error("patrastore: prepare failed", 26);
         return PATRA_ERR_IO;
@@ -328,7 +713,7 @@ fn patrastore_append(s, e) {
     patra_bind_text(st, 9, str_data(halg), str_len(halg));
     var r = patra_exec_prepared(db, st);
     patra_finalize(st);
-    if (r != PATRA_OK) {
+    if (r != PATRA_OK && r != PATRA_ERR_COLCOUNT) {
         sakshi_error("patrastore: insert failed", 25);
     }
     return r;
@@ -338,21 +723,41 @@ fn patrastore_append(s, e) {
 # The 1.8.0 patra group-commit numbers show ~64× speedup vs FULL on
 # real-disk btrfs/nvme. Toggles sync mode around the loop and restores
 # the caller's mode (in case they were already in BATCH for a larger
-# bulk window). Returns the count of successful inserts.
+# bulk window).
+#
+# Returns how many entries were stored. ⚠ It stops at the first one the store refuses
+# (2.15.0), so a count below vec_len(entries) is that entry's index, and what is stored
+# is an unbroken chain up to it. Through 2.14.0 it went on, and the entries after a
+# refused one linked to a row that was not there: the store never verified again.
+# To go on: chain_rewind the refused entry and those after it, newest first. ⚠ When that
+# answers 0 the chain has rotated since, the refused entry is in an archive, and nothing
+# puts this chain back: go on with a new one, or append before the chain fills up.
+#
+# -1 when the rows were written but the sync that makes them durable failed.
+#
+# Other threads wait for the whole batch: an append of theirs in the middle of it would
+# answer PATRA_OK with nothing synced.
 fn patrastore_append_batch(s, entries) {
     if (s == 0) { return 0; }
-    var prior_mode = patrastore_get_sync_mode(s);
-    patrastore_set_sync_mode(s, PATRA_SYNC_BATCH);
+    _ps_lock(s);
+    var r = _ps_put_all(s, entries);
+    _ps_unlock(s);
+    return r;
+}
+
+fn _ps_put_all(s, entries) {
+    var db = load64(s);
+    var prior_mode = patra_get_sync_mode(db);
+    patra_set_sync_mode(db, PATRA_SYNC_BATCH);
     var n = vec_len(entries);
     var ok = 0;
-    var i = 0;
-    while (i < n) {
-        var r = patrastore_append(s, vec_get(entries, i));
-        if (r == PATRA_OK) { ok = ok + 1; }
-        i = i + 1;
+    while (ok < n && _ps_put(s, vec_get(entries, ok)) == PATRA_OK) { ok += 1; }
+    if (ok < n) { sakshi_error("patrastore: batch stopped at a refused entry", 44); }
+    if (patra_flush(db) != PATRA_OK) {
+        sakshi_error("patrastore: batch not synced", 28);
+        ok = 0 - 1;
     }
-    patrastore_flush(s);
-    patrastore_set_sync_mode(s, prior_mode);
+    patra_set_sync_mode(db, prior_mode);
     return ok;
 }
 
@@ -369,14 +774,8 @@ fn patrastore_append_batch(s, entries) {
 fn patrastore_load_all_or_err(s) {
     sakshi_info("patrastore: load all", 20);
     if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
-    var db = load64(s);
-    # Parsed on the calling thread — never a cached handle. See
-    # `_patrastore_prepare_stmts` for what reusing one across threads costs.
-    var rs = patra_query(db, _ps_select_sql);
-    if (rs == 0) {
-        sakshi_error("patrastore: select failed", 25);
-        return error_new(LIBRO_ERR_STORE, "patrastore: query failed");
-    }
+    var rs = _ps_select(s, _ps_select_sql);
+    if (rs == 0) { return _ps_read_failed(); }
 
     var entries = vec_new();
     var n = patra_result_count(rs);
@@ -396,80 +795,19 @@ fn patrastore_load_all_or_err(s) {
 # Row → AuditEntry
 # ================================================================
 
-# Copy a null-terminated C string out of the patra result-set buffer
-# into independent heap memory, wrapped as a Str. Patra's rs buffer is
-# freed by patra_result_free() at the end of load_all; Strs built with
-# str_from() alone would dangle. This copies first.
-fn _ps_copy_cstr(cstr) {
-    var n = strlen(cstr);
-    var buf = alloc(n + 1);
-    memcpy(buf, cstr, n);
-    store8(buf + n, 0);
-    return str_new(buf, n);
-}
-
+# One row as an entry the caller keeps. ⚠ Built from `_ps_row_into`, the one reader of
+# a row. This function had its own through 2.14.0, which looked for a NUL: a full cell
+# without one ran on into whatever memory followed the result set.
 fn _patrastore_row_to_entry(rs, row) {
-    var e = fl_alloc(88);
-
-    var id_str = patra_result_get_str(rs, row, 0);
-    _filestore_parse_uuid(e, _ps_copy_cstr(id_str));
-
-    store64(e + 16, _ps_copy_cstr(
-        patra_result_get_str(rs, row, 1)));
-
-    store64(e + 24, _parse_severity(_ps_copy_cstr(
-          patra_result_get_str(rs, row, 2))));
-
-    store64(e + 32, _ps_copy_cstr(
-        patra_result_get_str(rs, row, 3)));
-
-    store64(e + 40, _ps_copy_cstr(
-        patra_result_get_str(rs, row, 4)));
-
-    var det = patra_result_get_str(rs, row, 5);
-    if (strlen(det) > 0) {
-        store64(e + 48, _ps_copy_cstr(det));
-    } else {
-        # 2.8.12 — preserve an EMPTY details instead of rewriting it to "{}".
-        # The substitution changed the entry's details between write and
-        # read, so every entry stored with an empty details failed
-        # verification on reload — a false integrity violation on a log
-        # nobody had touched.
-        store64(e + 48, str_from(""));
-    }
-
-    var aid = patra_result_get_str(rs, row, 6);
-    if (strlen(aid) > 0) {
-        store64(e + 56, _ps_copy_cstr(aid));
-    } else {
-        store64(e + 56, 0);
-    }
-
-    store64(e + 64, _ps_copy_cstr(
-        patra_result_get_str(rs, row, 7)));
-
-    store64(e + 72, _ps_copy_cstr(
-        patra_result_get_str(rs, row, 8)));
-
-    var ha = patra_result_get_str(rs, row, 9);
-    if (strlen(ha) > 0) {
-        store64(e + 80, _ps_copy_cstr(ha));
-    } else {
-        store64(e + 80, str_from(HASH_ALGORITHM));
-    }
-
-    return e;
+    var blk[248];
+    return _entry_keep(_ps_row_into(rs, row, &blk, &blk + 88));
 }
 
-# ================================================================
-# Len
-# ================================================================
-
+# How many entries the store holds. ⚠ 0 also when it cannot be read, as
+# patrastore_is_empty is then 1: patrastore_end answers -1 instead.
 fn patrastore_len(s) {
     if (s == 0) { return 0; }
-    var db = load64(s);
-    # Parsed on the calling thread — see `_patrastore_prepare_stmts`.
-    var rs = patra_query(db, _ps_count_sql);
+    var rs = _ps_select(s, _ps_count_sql);
     if (rs == 0) { return 0; }
     var n = patra_result_get_int(rs, 0, 0);
     patra_result_free(rs);
@@ -505,6 +843,7 @@ fn patrastore_load_and_verify(s) {
     var err = verify_chain(entries, 0);
     if (err != 0) {
         sakshi_error("patrastore: verify failed", 25);
+        _entries_drop(entries);
         return err;
     }
     return entries;
@@ -526,45 +865,93 @@ fn patrastore_load_and_verify(s) {
 # `patrastore_verify_streamed` uses the same walk to verify the store as
 # `patrastore_load_and_verify` does, entry by entry.
 #
-# ⚠ What this does NOT bound: patra's result set. patra has no cursor and no
-# OFFSET, so `SELECT *` holds every row, 2,560 bytes each (ten 256-byte STR
-# slots), for the length of the walk, and patra frees it at the end. The load
-# paths hold it too, on top of their copies. A bounded walk needs a row cursor
-# in patra (roadmap, 2.x.x).
+# ⚠ In a store without the order index, patra's result set is not bounded: one
+# `SELECT *` holds every row, 2,560 bytes each (ten 256-byte STR slots), for the
+# length of the walk, and patra frees it at the end. With the index (2.15.0,
+# patrastore_create_order_index) the walk holds _PS_WINDOW rows at a time.
 
 # A Str box over the STR cell at (row, col) of `rs`, written into `box`. The
-# length is patra's bounded scan, so a cell with no NUL reads as its 256-byte
-# slot, never past it. An unreadable cell is "".
+# scan for its end is bounded, as patra_result_get_str_len's is and a word at a time, so
+# a cell with no NUL reads as its 256-byte slot, never past it. An unreadable cell is "".
 fn _ps_cell(rs, row, col, box) {
     var p = patra_result_get_str(rs, row, col);
-    var n = patra_result_get_str_len(rs, row, col);
-    if (p == 0 || n < 0) { return _str_box_into(box, "", 0); }
+    if (p == 0) { return _str_box_into(box, "", 0); }
+    var n = memchr(p, 0, COL_STR_SZ);
+    if (n < 0) { n = COL_STR_SZ; }
     return _str_box_into(box, p, n);
 }
 
 # Fill scratch entry `e` (88 bytes) from row `row` of `rs`. `boxes` is 160
-# bytes for the ten Str boxes. Reads each field the way
-# `_patrastore_row_to_entry` does (an empty agent id is none, an empty algorithm
-# is HASH_ALGORITHM), so the two give the same hash, but copies nothing: `e` is
+# bytes for the ten Str boxes. The one reader of a row, and it copies nothing: `e` is
 # valid until `rs` is freed or the next row is read into it.
 fn _ps_row_into(rs, row, e, boxes) {
-    _filestore_parse_uuid(e, _ps_cell(rs, row, 0, boxes));
-    store64(e + 16, _ps_cell(rs, row, 1, boxes + 16));
-    store64(e + 24, _parse_severity(_ps_cell(rs, row, 2, boxes + 32)));
-    store64(e + 32, _ps_cell(rs, row, 3, boxes + 48));
-    store64(e + 40, _ps_cell(rs, row, 4, boxes + 64));
-    store64(e + 48, _ps_cell(rs, row, 5, boxes + 80));
-    var aid = _ps_cell(rs, row, 6, boxes + 96);
-    if (str_len(aid) == 0) { aid = 0; }
-    store64(e + 56, aid);
-    store64(e + 64, _ps_cell(rs, row, 7, boxes + 112));
-    store64(e + 72, _ps_cell(rs, row, 8, boxes + 128));
-    var ha = _ps_cell(rs, row, 9, boxes + 144);
-    if (str_len(ha) == 0) {
-        ha = _str_box_into(boxes + 144, HASH_ALGORITHM, strlen(HASH_ALGORITHM));
+    var i = 0;
+    while (i < 10) {
+        _ps_cell(rs, row, i, boxes + i * 16);
+        i += 1;
     }
-    store64(e + 80, ha);
+    _entry_from_boxes(e, boxes);
     return e;
+}
+
+# A walk over every stored entry, in order, one scratch entry at a time. With the
+# order index it reads _PS_WINDOW rows at a time, else all of them at once.
+#   rs, row, rows: the result set being read, the next row in it, how many it has
+#   seen: entries handed out. last: how many a windowed walk hands out, 0 for one
+#   read. failed: 1 when a window could not be read.
+#derive(accessors)
+struct _ps_walk { store; rs; row; seen; last; failed; }
+
+# 1, or 0 when the store cannot be read. Close it either way after a 1. The three walk
+# functions take the lock for each read, and none is held between entries.
+fn _ps_walk_open(w, s) {
+    _ps_walk_set_store(w, s);
+    _ps_walk_set_rs(w, 0);
+    _ps_walk_set_row(w, 0);
+    _ps_walk_set_seen(w, 0);
+    _ps_lock(s);
+    _ps_walk_set_last(w, _ps_countable(s));
+    _ps_unlock(s);
+    _ps_walk_set_failed(w, 0);
+    if (_ps_walk_last(w) > 0) { return 1; }
+    var rs = _ps_select(s, _ps_select_sql);
+    _ps_walk_set_rs(w, rs);
+    if (rs == 0) { return 0; }
+    return 1;
+}
+
+# The next entry, read into `blk` (248 bytes: the entry and its ten boxes), or 0
+# at the end. ⚠ Also 0 when a window cannot be read: _ps_walk_close tells.
+fn _ps_walk_next(w, blk) {
+    var rs = _ps_walk_rs(w);
+    var row = _ps_walk_row(w);
+    if (_ps_walk_last(w) > 0) {
+        if (rs == 0 || row == patra_result_count(rs)) {
+            if (rs != 0) { patra_result_free(rs); }
+            _ps_walk_set_rs(w, 0);
+            var left = _ps_walk_last(w) - _ps_walk_seen(w);
+            if (left == 0) { return 0; }
+            if (left > _PS_WINDOW) { left = _PS_WINDOW; }
+            var s = _ps_walk_store(w);
+            _ps_lock(s);
+            rs = _ps_window(load64(s), _ps_walk_seen(w), left);
+            _ps_unlock(s);
+            if (rs == 0) { _ps_walk_set_failed(w, 1); return 0; }
+            _ps_walk_set_rs(w, rs);
+            row = 0;
+        }
+    }
+    if (row >= patra_result_count(rs)) { return 0; }
+    _ps_walk_set_row(w, row + 1);
+    _ps_walk_set_seen(w, _ps_walk_seen(w) + 1);
+    return _ps_row_into(rs, row, blk, blk + 88);
+}
+
+# Frees what the walk holds. 0, or 1 when it stopped because a read failed.
+fn _ps_walk_close(w) {
+    if (_ps_walk_rs(w) != 0) { patra_result_free(_ps_walk_rs(w)); }
+    _ps_walk_set_rs(w, 0);
+    return _ps_walk_failed(w);
 }
 
 # Call `visit(ctx, e, index)` for every stored entry, in the order
@@ -581,22 +968,20 @@ fn _ps_row_into(rs, row, e, boxes) {
 # Check with `libro_is_error`, which is safe on a count.
 fn patrastore_each(s, visit, ctx) {
     if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
-    # Parsed on the calling thread, as every read is (see _patrastore_prepare_stmts).
-    var rs = patra_query(load64(s), _ps_select_sql);
-    if (rs == 0) {
-        sakshi_error("patrastore: select failed", 25);
-        return error_new(LIBRO_ERR_STORE, "patrastore: query failed");
-    }
+    var w[48];
+    if (_ps_walk_open(&w, s) == 0) { return _ps_read_failed(); }
     var blk[248];
-    var n = patra_result_count(rs);
     var i = 0;
     var go = 1;
-    while (i < n && go == 1) {
-        _ps_row_into(rs, i, &blk, &blk + 88);
-        if (fncall3(visit, ctx, &blk, i) != 0) { go = 0; }
-        i += 1;
+    while (go == 1) {
+        var e = _ps_walk_next(&w, &blk);
+        if (e == 0) { go = 0; }
+        else {
+            if (fncall3(visit, ctx, e, i) != 0) { go = 0; }
+            i += 1;
+        }
     }
-    patra_result_free(rs);
+    if (_ps_walk_close(&w) != 0) { return _ps_read_failed(); }
     return i;
 }
 
@@ -613,41 +998,24 @@ fn patrastore_each(s, visit, ctx) {
 fn patrastore_verify_streamed(s) {
     sakshi_info("patrastore: verify streamed", 27);
     if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
-    var rs = patra_query(load64(s), _ps_select_sql);
-    if (rs == 0) {
-        sakshi_error("patrastore: select failed", 25);
-        return error_new(LIBRO_ERR_STORE, "patrastore: query failed");
-    }
+    var w[48];
+    if (_ps_walk_open(&w, s) == 0) { return _ps_read_failed(); }
     var blk[248];
-    var prevbuf[272];                # 256 bytes of hash, then its Str box
-    var prev = _str_box_into(&prevbuf + 256, &prevbuf, 0);
-    var n = patra_result_count(rs);
+    var link[80];
+    _link_first(&link);
     var err = 0;
     var i = 0;
-    while (i < n && err == 0) {
-        var e = _ps_row_into(rs, i, &blk, &blk + 88);
-        var this_prev = entry_prev_hash(e);
-        if (entry_verify(e) == 0) {
-            sakshi_error("verify: hash mismatch", 21);
-            err = error_integrity(i, str_clone(entry_hash(e)), entry_compute_hash(e));
-        } elif (constant_time_eq_str(this_prev, prev) == 0) {
-            if (i == 0) {
-                sakshi_error("verify: genesis linkage broken", 30);
-            } else {
-                sakshi_error("verify: linkage broken", 22);
-            }
-            err = error_integrity(i, str_clone(prev), str_clone(this_prev));
-        } else {
-            # The next entry links to this one. A hash cell is at most 256
-            # bytes (patra's slot), and prevbuf holds that.
-            var h = entry_hash(e);
-            memcpy(&prevbuf, str_data(h), str_len(h));
-            prev = _str_box_into(&prevbuf + 256, &prevbuf, str_len(h));
+    var e = _ps_walk_next(&w, &blk);
+    while (e != 0 && err == 0) {
+        err = _verify_next(e, i, &link);
+        if (err == 0) {
             i += 1;
+            e = _ps_walk_next(&w, &blk);
         }
     }
-    patra_result_free(rs);
+    var cut = _ps_walk_close(&w);
     if (err != 0) { return err; }
+    if (cut != 0) { return _ps_read_failed(); }
     return i;
 }
 
@@ -657,10 +1025,14 @@ fn patrastore_verify_streamed(s) {
 
 # 2.14.0: judges each row where it lies and copies only the matches. It loaded the
 # whole store onto the global heap first, every row of it for good, to return a few.
+#
+# ⚠ An empty vec also when the store cannot be read, here and in patrastore_by_source:
+# a vec is all they can return. patrastore_query_a and patrastore_by_source_a return an
+# error object then, and take 0 for the global heap.
 fn patrastore_query(s, filter) {
     var entries = vec_new();
     if (s == 0) { return entries; }
-    var rs = patra_query(load64(s), _ps_select_sql);
+    var rs = _ps_select(s, _ps_select_sql);
     if (rs == 0) {
         sakshi_error("patrastore: select failed", 25);
         return entries;
@@ -692,33 +1064,39 @@ fn patrastore_query(s, filter) {
 # ⚠ patra still builds its own result set for each read and frees it at the end:
 # 2,560 bytes for every row it selects (see "Streaming read" above).
 
-# Copy rows [from, to) of `rs` that match `filter` (0: all of them) into a vec in
-# `a`. Frees `rs`.
-fn _ps_collect_a(a, rs, from, to, filter) {
-    if (a == 0) { a = default_alloc(); }        # vec_new_a needs one
-    var n = patra_result_count(rs);
-    if (to > n) { to = n; }
-    var out = vec_new_a(a);
-    var refused = 0;
-    if (out == 0) { refused = 1; }
+# Copy rows [from, to) of `rs` that match `filter` (0: all of them) onto the end of
+# `out`, a vec in `a`. 0, or -1 when `a` refused one.
+fn _ps_copy_rows(a, out, rs, from, to, filter) {
     var blk[248];
     var i = from;
-    while (i < to && refused == 0) {
+    while (i < to) {
         var e = _ps_row_into(rs, i, &blk, &blk + 88);
         var want = 1;
         if (filter != 0) { want = query_matches(filter, e); }
         if (want == 1) {
             var kept = entry_clone_a(a, e);
-            if (kept == 0) { refused = 1; }
-            elif (vec_push_a(a, out, kept) < 0) { refused = 1; }
+            if (kept == 0) { return 0 - 1; }
+            if (vec_push_a(a, out, kept) < 0) { return 0 - 1; }
         }
         i += 1;
     }
+    return 0;
+}
+
+fn _ps_refused() {
+    sakshi_error("patrastore: the allocator refused a row", 39);
+    return error_new(LIBRO_ERR_STORE, "patrastore: allocator refused");
+}
+
+# The rows of `rs` as above, in a new vec in `a`, or an error object. Frees `rs`.
+fn _ps_collect_a(a, rs, from, to, filter) {
+    if (a == 0) { a = default_alloc(); }        # vec_new_a needs one
+    if (to > patra_result_count(rs)) { to = patra_result_count(rs); }
+    var out = vec_new_a(a);
+    var r = 0 - 1;
+    if (out != 0) { r = _ps_copy_rows(a, out, rs, from, to, filter); }
     patra_result_free(rs);
-    if (refused == 1) {
-        sakshi_error("patrastore: the allocator refused a row", 39);
-        return error_new(LIBRO_ERR_STORE, "patrastore: allocator refused");
-    }
+    if (r != 0) { return _ps_refused(); }
     return out;
 }
 
@@ -733,24 +1111,29 @@ var _PS_PAGE_END = 1000000000000000;
 # Entries `offset` to `offset + limit - 1` of the store, from 0 in the order they
 # were appended, in `a`. Fewer when the store ends first, none past its end. A
 # negative offset is 0; a limit below 1 is no entries. For the newest `limit`, take
-# `offset` from patrastore_len.
+# `offset` from patrastore_end.
 #
-# ⚠ A page costs as much as every row before it. audit_entries has no ordered INT
-# column for a patra index to find a position by, so this asks for the first
-# offset + limit rows and copies out the last of them: cheap near the start, and the
-# whole table for the newest page.
+# With the order index a page costs what it holds. ⚠ Without it, a page costs as
+# much as every row before it: this asks for the first offset + limit rows and
+# copies out the last of them, which for the newest page is the whole table.
 fn patrastore_load_page_a(a, s, offset, limit) {
     if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
     if (offset < 0) { offset = 0; }
     if (limit < 0) { limit = 0; }
     # Past any offset beyond the end this is negative, and the page is empty.
     if (limit > _PS_PAGE_END - offset) { limit = _PS_PAGE_END - offset; }
+    if (a == 0) { a = default_alloc(); }
+    _ps_lock(s);
+    var page = 0;
+    if (_ps_has_seq(s) == 1) { page = _ps_page_ordered(a, load64(s), offset, limit); }
+    _ps_unlock(s);
+    if (page != 0) { return page; }
     # "SELECT * FROM audit_entries LIMIT " and up to 16 digits.
     var sql[64];
     memcpy(&sql, "SELECT * FROM audit_entries LIMIT ", 34);
     var dn = fmt_int_buf(offset + limit, &sql + 34);
     store8(&sql + 34 + dn, 0);
-    var rs = patra_query(load64(s), &sql);
+    var rs = _ps_select(s, &sql);
     if (rs == 0) { return _ps_read_failed(); }
     return _ps_collect_a(a, rs, offset, offset + limit, 0);
 }
@@ -758,7 +1141,7 @@ fn patrastore_load_page_a(a, s, offset, limit) {
 # `patrastore_query` in `a`. A `filter` of 0 matches everything.
 fn patrastore_query_a(a, s, filter) {
     if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
-    var rs = patra_query(load64(s), _ps_select_sql);
+    var rs = _ps_select(s, _ps_select_sql);
     if (rs == 0) { return _ps_read_failed(); }
     return _ps_collect_a(a, rs, 0, patra_result_count(rs), filter);
 }
@@ -766,7 +1149,7 @@ fn patrastore_query_a(a, s, filter) {
 # `patrastore_by_source` in `a`: through the index on `src`, when there is one.
 fn patrastore_by_source_a(a, s, source) {
     if (s == 0 || source == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store or source"); }
-    var rs = _ps_select_source(load64(s), source);
+    var rs = _ps_select_source(s, source);
     if (rs == 0) { return _ps_read_failed(); }
     return _ps_collect_a(a, rs, 0, patra_result_count(rs), 0);
 }
@@ -786,21 +1169,27 @@ fn patrastore_by_source_a(a, s, source) {
 #   * `source` reaches here from consumer-supplied and stored data.
 # Now bound, like the write path: the value is compared as bytes and never
 # reparsed as SQL, so no escaping is involved at all.
-fn _ps_select_source(db, source) {
+#
+# Takes the lock.
+fn _ps_select_source(s, source) {
+    var db = load64(s);
+    _ps_lock(s);
+    var rs = 0;
     var st = patra_prepare(db, "SELECT * FROM audit_entries WHERE src = ?");
     if (st == 0) {
         sakshi_error("patrastore: by_source prepare failed", 36);
-        return 0;
+    } else {
+        patra_bind_text(st, 0, str_data(source), str_len(source));
+        rs = patra_query_prepared(db, st);
+        patra_finalize(st);
     }
-    patra_bind_text(st, 0, str_data(source), str_len(source));
-    var rs = patra_query_prepared(db, st);
-    patra_finalize(st);
+    _ps_unlock(s);
     return rs;
 }
 
 fn patrastore_by_source(s, source) {
     if (s == 0 || source == 0) { return vec_new(); }
-    var rs = _ps_select_source(load64(s), source);
+    var rs = _ps_select_source(s, source);
     if (rs == 0) { return vec_new(); }
 
     var entries = vec_new();
@@ -821,15 +1210,27 @@ fn patrastore_by_source(s, source) {
 
 fn patrastore_begin(s) {
     if (s == 0) { return PATRA_ERR_IO; }
-    return patra_begin(load64(s));
+    _ps_lock(s);
+    var r = patra_begin(load64(s));
+    if (r == PATRA_OK) { store64(s + 16, 1); }
+    _ps_unlock(s);
+    return r;
 }
 
 fn patrastore_commit(s) {
     if (s == 0) { return PATRA_ERR_IO; }
-    return patra_commit(load64(s));
+    _ps_lock(s);
+    store64(s + 16, 0);
+    var r = patra_commit(load64(s));
+    _ps_unlock(s);
+    return r;
 }
 
 fn patrastore_rollback(s) {
     if (s == 0) { return PATRA_ERR_IO; }
-    return patra_rollback(load64(s));
+    _ps_lock(s);
+    store64(s + 16, 0);
+    var r = patra_rollback(load64(s));
+    _ps_unlock(s);
+    return r;
 }

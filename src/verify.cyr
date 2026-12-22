@@ -80,3 +80,36 @@ fn verify_chain(entries, base_index) {
     }
     return verify_chain_from(entries, base_index, 0);
 }
+
+# ================================================================
+# One entry at a time (2.15.0)
+# ================================================================
+# What the streamed verifiers of the two stores share. `link` is 80 bytes: the hash the
+# next entry has to link to, and its Str.
+
+fn _link_first(link) {
+    _str_box_into(link + 64, link, 0);
+    return 0;
+}
+
+# Check entry `i` of a log and make `link` its hash: 0, or an error naming it.
+fn _verify_next(e, i, link) {
+    var prev = link + 64;
+    var this_prev = entry_prev_hash(e);
+    if (entry_verify(e) == 0) {
+        sakshi_error("verify: hash mismatch", 21);
+        return error_integrity(i, str_clone(entry_hash(e)), entry_compute_hash(e));
+    }
+    if (constant_time_eq_str(this_prev, prev) == 0) {
+        if (i == 0) {
+            sakshi_error("verify: genesis linkage broken", 30);
+        } else {
+            sakshi_error("verify: linkage broken", 22);
+        }
+        return error_integrity(i, str_clone(prev), str_clone(this_prev));
+    }
+    # A hash that verified is 64 characters.
+    memcpy(link, str_data(entry_hash(e)), 64);
+    _str_box_into(prev, link, 64);
+    return 0;
+}

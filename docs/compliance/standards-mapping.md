@@ -30,13 +30,13 @@ crate).
 | **PCI DSS 4.0** 10.2 | Audit log content | Structured entries: who, what, when, where, outcome | Covered |
 | **PCI DSS 4.0** 10.3 | Tamper detection | Hash chain — modification of any entry breaks all successor hashes | Covered |
 | **PCI DSS 4.0** 10.5 | Log integrity | File locking, hash verification, Merkle proofs, signed tree heads | Covered |
-| **PCI DSS 4.0** 10.7 | Log retention | `retention_pci_dss()` — 12 months | Covered |
+| **PCI DSS 4.0** 10.7 | Log retention | `retention_pci_dss()` — 12 months (366 days, 2.15.0) | Covered |
 | **HIPAA** 164.312(b) | Audit controls | Structured logging with severity, source, action, details | Covered |
 | **HIPAA** 164.312(c) | Integrity controls | SHA-256 hash verification; Ed25519 signatures | Covered |
-| **HIPAA** 164.530(j) | Record retention | `retention_hipaa()` — 6 years | Covered |
+| **HIPAA** 164.530(j) | Record retention | `retention_hipaa()` — 6 years (2,192 days, 2.15.0) | Covered |
 | **GDPR** Art 5(1)(f) | Integrity & confidentiality | Hash-chain integrity; encryption-at-rest is consumer's responsibility | Partial |
 | **GDPR** Art 30 | Records of processing | Structured entries: source, action, agent, timestamp, details | Covered |
-| **SOX** Section 802 | Record retention | `retention_sox()` — 7 years | Covered |
+| **SOX** Section 802 | Record retention | `retention_sox()` — 7 years (2,557 days, 2.15.0) | Covered |
 | **eIDAS** Art 34 | Qualified timestamps | See [Timestamp Integrity](#timestamp-integrity) | Not covered |
 | **RFC 9162** | Verifiable logs (CT-style) | Merkle tree with `0x00`/`0x01` leaf/internal domain separation and odd-node promotion (2.8.11); O(log N) inclusion + RFC 9162 consistency proofs | Covered |
 

@@ -87,6 +87,12 @@ proof_with_anchor(ip, anchor);
 var vk = verifying_key_from_signing(sk);
 var pv = proof_verify_signed(ip, vk);
 # pv_is_valid(pv) == 1
+
+# ⚠ That is a proof of a WHOLE log. When the chain has rotated or been trimmed, its first
+# entry links to an archived one, and the reader says which (2.15.0):
+#   proof_verify_signed_from(ip, vk, last_hash_of_the_archive)
+# proof_continues_from(ip) is what the bundle itself says it continues from. Passing that
+# back accepts any start: whoever holds the key could have left the oldest entries out.
 ```
 
 ## Ark — Package Operations
@@ -105,7 +111,9 @@ chain_append(audit, SEV_WARNING, str_from("ark"), str_from("package.vulnerabilit
 
 # Export for compliance audit
 var fd = file_open("package-audit.csv", O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
-export_csv(chain_entries(audit), fd);
+if (export_csv(chain_entries(audit), fd) != 0) {
+    # not all of it was written (2.15.0; it answered 0 whatever happened)
+}
 file_close(fd);
 ```
 
@@ -200,7 +208,7 @@ stdlib = [ "...", "slice" ]
 
 [deps.libro]
 git = "https://github.com/MacCracken/libro.git"
-tag = "2.14.0"
+tag = "2.15.0"
 modules = ["dist/libro.cyr", "src/tsa_verify.cyr"]
 
 [deps.sigil_tsa]
@@ -229,22 +237,26 @@ chain_append(audit, SEV_WARNING, str_from("daimon"), str_from("quota"),
 # Round-trip to a JSON Lines snapshot. Line 0 is the chain meta
 # (prev_chain_hash + max_capacity); lines 1+ are entries in the
 # same shape FileStore emits.
-chain_export(audit, str_from("audit.jsonl"));
+# 0, or -1 with the file that was there untouched: the snapshot is written
+# beside it and renamed over it (2.15.0). The path is a file, not a device.
+if (chain_export(audit, str_from("audit.jsonl")) != 0) {
+    # not written
+}
 
 # Reload on a different host, or after a restart.
 var restored = chain_import(str_from("audit.jsonl"));
 
-# The restored chain hash-verifies end-to-end without the original
-# memory. Consumers forwarding snapshots between nodes should verify
-# before trusting the contents.
-var verify_err = chain_verify(restored);
-# verify_err == 0 on success; non-zero is an error object.
-# ⚠ chain_import itself returns 0 for a missing or invalid header (since
-# 2.8.11 it actually honours that contract — before, a headerless JSONL
-# imported minus its genesis entry and still looked valid). Check it:
+# ⚠ chain_import returns 0 for a file that cannot be read, is empty, has a
+# missing or invalid header, or holds a record that does not parse. Check it
+# before anything else:
 if (restored == 0) {
     # not a libro chain export
 }
+
+# It reads; it does not verify. Consumers forwarding snapshots between nodes
+# verify before trusting the contents.
+var verify_err = chain_verify(restored);
+# verify_err == 0 on success; non-zero is an error object.
 
 # Overflow archives (from capacity-capped rotation) are NOT part of
 # the snapshot — drive a FileStore or PatraStore directly if you
@@ -277,7 +289,9 @@ Same for `patrastore_load_and_verify` and `entry_new_validated`:
 ```cyrius
 var e = entry_new_validated(SEV_INFO, source, action, details, prev);
 if (libro_is_error(e) == 1) {
-    # field too long — error_code(e) says which
+    # LIBRO_ERR_FIELD_TOO_LONG, or LIBRO_ERR_FIELD_INVALID (2.15.0): no such
+    # severity, no source or action, or text that is not UTF-8.
+    # error_field_name(e) says which field.
 }
 ```
 
@@ -290,15 +304,34 @@ legitimate success for an empty log. Use `libro_is_error(r) == 0`, never
 ```cyrius
 var n = filestore_verify_streamed(fs, 8);
 if (libro_is_error(n) == 1) {
-    # I/O failure, or a record over 64KB
+    # I/O failure, a record that does not parse, or a line of 16 MB
 }
 else {
     # n entries verified; n may legitimately be 0
 }
 ```
 
-`libro_is_error` is safe to call on any of these — it rejects small integers
-and misaligned values before dereferencing.
+`libro_is_error` is safe to call on any of these. It looks only at addresses an
+error object has been handed out at. Through 2.14.0 it judged by size and
+crashed on a count of 65,536 or more that was a multiple of 8.
+
+**The writers answer too (2.15.0).** `filestore_append`, `export_jsonl`,
+`export_csv` and `chain_export` return 0, or -1 when the disk did not take it;
+they answered 0 whatever happened. An entry the log did not take has to leave
+the chain, or the next one links to a record nobody has:
+
+```cyrius
+var e = chain_append(audit, SEV_INFO, source, action, details);
+if (filestore_append(fs, e) != 0) {
+    chain_rewind(audit, e);      # and tell someone the log is not being written
+}
+```
+
+No store takes an entry that `entry_verify` could never accept: a severity outside
+the enum, a `hash_algorithm` other than `sha256`, a `prev_hash` that is neither
+empty nor a hash. So seed a chain (`chain_set_prev_hash`) with the hash of an entry,
+or with nothing. `chain_export` refuses a chain seeded otherwise, and a file that is
+read-only.
 
 ## Retention Pattern — Compliance
 
@@ -313,7 +346,9 @@ var archive = chain_apply_retention(audit, policy);
 if (archive != 0) {
     # Export archived entries before discarding
     var fd = file_open("archive.jsonl", O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
-    export_jsonl(archive_entries(archive), fd);
+    if (export_jsonl(archive_entries(archive), fd) != 0) {
+        # keep the archive: this file is not a copy of it
+    }
     file_close(fd);
 }
 ```
@@ -494,15 +529,19 @@ A hybrid `entry_sig` is structurally a superset of an Ed25519
 `entry_sig`: slot-1 carries the same Ed25519 hex sig + pk a
 pre-2.3 verifier expected. A consumer who has *not* upgraded to
 a hybrid vk can still verify the Ed25519 portion of a hybrid
-signature by constructing an Ed25519-only vk:
+signature with the signer's Ed25519 public key:
 
 ```cyrius
-# Read just the Ed25519 portion of a hybrid sig with a 2.x vk.
-var vk_ed = verifying_key_from_bytes(
-    hex_decode_str(entry_sig_verifying_key(sig)));
+# The key you were given for this signer: 64 hex characters, from your own
+# configuration. 0 when it is not a key.
+var vk_ed = verifying_key_from_hex(trusted_ed25519_hex, SIG_ALG_ED25519);
 # vk_ed.algorithm == SIG_ALG_ED25519 → verify dispatches to ed25519_verify.
 verify_entry_signature(vk_ed, entry, sig);
 ```
+
+⚠ **Never build the key from the signature** (`entry_sig_verifying_key(sig)`), as
+this guide showed until 2.15.0. Whoever forges a signature writes the key that
+goes with it, so that check accepts every forgery.
 
 This is the explicit single-algorithm fallback — useful while a
 fleet rolls out the hybrid-aware verifier. It loses the PQ
@@ -537,10 +576,28 @@ write and indexed read paths.
 ```cyrius
 # Replaces N individual patrastore_append calls in a loop:
 var ok = patrastore_append_batch(ps, entries_vec);
-# `ok` is the count of successful inserts. The fn internally toggles
-# patra to SYNC_BATCH mode for the loop and flushes + restores the
-# caller's prior sync mode before returning.
+# The fn internally toggles patra to SYNC_BATCH mode for the loop and
+# flushes + restores the caller's prior sync mode before returning.
+if (ok < 0) {
+    # written, but the sync failed: they may not survive a crash
+}
+elif (ok < vec_len(entries_vec)) {
+    # Entry `ok` was refused (a field over 255 bytes, a full disk) and nothing
+    # after it was written. Take it and those after it off the chain, newest
+    # first, and what is stored and the chain agree again.
+    var i = vec_len(entries_vec);
+    while (i > ok) {
+        i -= 1;
+        if (chain_rewind(chain, vec_get(entries_vec, i)) == 0) {
+            # The chain has rotated since: that entry is in an archive, and this
+            # chain cannot be put back. Go on with a new one.
+        }
+    }
+}
 ```
+
+⚠ Through 2.14.0 the batch went on past a refused entry. The ones after it then
+linked to a row that was not there, and the store never verified again.
 
 Patra's `SYNC_BATCH` mode amortizes fdatasync across multiple
 mutating writes — auto-flushes every 64 writes (the `PATRA_BATCH_FLUSH_N`
@@ -549,10 +606,11 @@ threshold), on `patra_flush`, on `patra_close`, or on switch back to
 (per the patra 1.8.0 changelog: 19.5 ms/insert SYNC_FULL → 306 µs/insert
 SYNC_BATCH amortized for 500-insert bulk loops).
 
-**Durability contract**: a successful `patrastore_append_batch` means
-all entries are in OS page cache and visible to the same process. The
-final `patrastore_flush` ensures they survive a crash; without that
-flush, up to 63 entries could be lost (the auto-flush window).
+**Durability contract**: a `patrastore_append_batch` that returns the
+length of the vec has synced every entry. If you hold `SYNC_BATCH` open
+yourself, `patrastore_flush` or `patrastore_close` is what syncs the last
+of them, up to 63: check that it returns `PATRA_OK`. `patrastore_close`
+always answered 0 through 2.14.0.
 
 **Tmpfs caveat**: on `/tmp` (tmpfs) fdatasync is a no-op and the
 SYNC_FULL vs SYNC_BATCH delta vanishes. libro's bench rows
@@ -626,6 +684,18 @@ the cached SELECT / COUNT of 2.4.0–2.8.8 did when a consumer read the
 store from a worker thread (fixed in 2.8.9). The parse cost is small
 next to the full-table read behind both. No API change either way.
 
+**One handle may be shared by threads (2.15.0).** Each call holds the store's own
+lock while patra works. Until then a thread that read while another appended lost
+entries, and sometimes the file: patra takes no lock for a read on a handle that
+another thread writes. Two things are still yours:
+
+- **The chain.** libro takes no lock for it, and an entry has to reach the store in
+  the order the chain made it. Append to both under one lock of your own.
+- **A transaction is the handle's, not the thread's.** What another thread appends
+  between `patrastore_begin` and `patrastore_rollback` is undone with the rest, though
+  its append answered `PATRA_OK`. Give a thread that needs a transaction of its own
+  its own `patrastore_open`.
+
 ## A request arena: `chain_append_a`, `chain_rewind` and the streamed read (2.11.4)
 
 A server that gives each request an arena can keep audit appends out of the
@@ -643,7 +713,7 @@ if (e == 0) {
     # the arena refused the block; the chain is unchanged
 }
 var rc = patrastore_append(store, e);       # allocates nothing
-if (rc != PATRA_OK) {
+if (rc != PATRA_OK && patrastore_has(store, e) == 0) {
     # The store did not take e: put the head back on its predecessor, so
     # the next entry links to the last stored one. Not
     # chain_set_prev_hash(chain, entry_prev_hash(e)): that Str is in the
@@ -653,6 +723,14 @@ if (rc != PATRA_OK) {
 # ... copy what must outlive the request, then reset the arena.
 reset_via(req_arena);
 ```
+
+⚠ **Ask `patrastore_has` before the rewind (2.15.0).** `PATRA_ERR_IO` does not say
+that the entry is not stored: when the row is written and the sync after it fails,
+that is the answer, and the row is there. A chain rewound past it forks. The next
+entry links around the stored one, and the store never verifies again.
+`patrastore_has(s, e)` is 1, 0, or -1 when the store cannot be read; it reads every
+row, which only a failed append costs. This
+guide rewound on any code until 2.15.0: check code that was written from it.
 
 `source`, `action` and `details` stay the caller's, as with `chain_append`. On a
 retaining chain `chain_append_a` builds on the global heap, because the chain
@@ -679,8 +757,10 @@ if (libro_is_error(n) == 1) {
 
 Neither keeps anything once it returns. At 100,000 entries a load-and-verify
 keeps 42.9 MB on the global heap; the streamed verify keeps none, in the same
-time. ⚠ Both still hold patra's result set for the length of the walk, 2,560
-bytes a row, because patra has no row cursor.
+time. ⚠ While they run, both hold patra's result set, 2,560 bytes a row, because
+the read is one `SELECT` of the whole table. With the order index (below) they
+hold 256 rows at a time: verifying 20,000 entries peaks at 13 MB of process
+memory, where it was 51.
 
 ### Reading entries into an arena (2.14.0)
 
@@ -690,8 +770,12 @@ the vec and the entries all go back when you reset it:
 
 ```cyrius
 # The newest 50 entries, oldest of them first.
-var from = patrastore_len(ps) - 50;
-var page = patrastore_load_page_a(request_arena, ps, from, 50);
+var end = patrastore_end(ps);
+if (end < 0) {
+    # The store could not be read. (patrastore_len answers 0 then.)
+    return 1;
+}
+var page = patrastore_load_page_a(request_arena, ps, end - 50, 50);
 if (libro_is_error(page) == 1) {
     # The store could not be read, or the arena is too small.
     return 1;
@@ -712,11 +796,50 @@ An entry takes about 410 bytes of arena with short strings, more with longer one
 not `entry_free` these entries; reset the arena. `entry_clone_a(a, e)` copies one
 entry the same way, to keep one that `patrastore_each` showed you.
 
-⚠ **A page near the end costs as much as the whole table.** libro's table has no
-ordered column to find a position by, so the read asks for the first
-`offset + limit` rows and copies out the last of them. In a store of 20,000 entries the oldest 50 take 0.24 ms and the
-newest 50 take 60 ms, with 2,560 bytes of patra's memory for each row it passed,
-freed before the call returns. Keep a cache if you show the newest page often.
+⚠ **Without the order index, a page near the end costs as much as the whole
+table**: the read asks for the first `offset + limit` rows and copies out the last
+of them. In a store of 20,000 entries the oldest 50 take 0.13 ms and the newest 50
+take 56 ms, with 2,560 bytes of patra's memory for each row it passed, freed before
+the call returns.
+
+### The order index: `patrastore_create_order_index` (2.15.0, opt-in)
+
+Gives each entry its number in the store, 1, 2, 3, with an index on it, so that a
+page, the newest entry and a walk are found by number:
+
+```cyrius
+var ps = patrastore_open(path);
+var rc = patrastore_create_order_index(ps);     # at every open: cheap once it is there
+if (rc != PATRA_OK) {
+    # the store is as it was, and works as before
+}
+```
+
+| | without | with |
+|---|---:|---:|
+| the newest 50 of 20,000 | 56 ms | 0.17 ms |
+| `patrastore_end` | 22 ms | 0.02 ms |
+| `patrastore_verify_streamed`, 20,000 | 74 ms, 51 MB peak | 124 ms, 13 MB peak |
+| one append, without a sync | 22 µs | 35 µs |
+
+So: worth it for a store whose newest page is shown, or whose size worries you, and a
+cost for one that is only written and verified.
+
+- **On a store that holds entries, it rewrites the table**, in one transaction: 20,000
+  entries take about a second, 2,560 bytes of memory each, and as much room in the
+  file again, which later appends use. Other threads and processes wait. A crash or a
+  full disk leaves the old table: killed at 260 points of the rewrite, every store came
+  back whole, with the index or without it, and so did five on disks that were too small.
+- **It is one way.** A libro before 2.15.0 can read the store and not append to it, and
+  one before 2.11.4 cannot open it. Move every process that writes the store first.
+- **Make the source index after it**, not before: the rewrite does not carry it over.
+- `patrastore_end(s)` is where the next entry goes, and -1 when the store cannot be
+  read. It reads one entry; `patrastore_len` reads every row.
+- ⚠ **The numbers are not evidence.** No hash covers them. A walk checks them against
+  the rows and never leaves one out unsaid, but edited numbers can put the wrong
+  entries on a page, and one edited to the largest there is ends the numbering: each
+  append then answers `PATRA_ERR_FULL`. What proves the order is the chain:
+  `patrastore_verify_streamed`.
 
 ## Hardening — Landlock sandbox for PatraStore
 
@@ -736,34 +859,37 @@ depends on the consumer's deployment shape.
 include "lib/security.cyr"
 include "lib/syscalls.cyr"
 
-# Build a ruleset that gates filesystem writes + reads.
-var attr[16];
-store64(&attr,
-    LANDLOCK_ACCESS_FS_WRITE_FILE
+# What the audit directory allows, and nowhere else does. REMOVE_FILE is for
+# chain_export, which renames its snapshot into place.
+var rights = LANDLOCK_ACCESS_FS_WRITE_FILE
   | LANDLOCK_ACCESS_FS_READ_FILE
   | LANDLOCK_ACCESS_FS_READ_DIR
-  | LANDLOCK_ACCESS_FS_MAKE_REG);
+  | LANDLOCK_ACCESS_FS_MAKE_REG
+  | LANDLOCK_ACCESS_FS_REMOVE_FILE;
+var attr[8];
+store64(&attr, rights);
 var ruleset_fd = sys_landlock_create_ruleset(&attr, 8, 0);
 if (ruleset_fd < 0) {
     # kernel < 5.13 or syscall blocked
 }
 
-# Allow read+write+create only beneath /var/lib/audit/.
-var path_fd = sys_open("/var/lib/audit", O_PATH | O_CLOEXEC, 0);
+# Allow them beneath /var/lib/audit/ alone.
+var dir_fd = sys_open("/var/lib/audit", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
 var rule_attr[16];
-store64(&rule_attr,
-    LANDLOCK_ACCESS_FS_WRITE_FILE
-  | LANDLOCK_ACCESS_FS_READ_FILE
-  | LANDLOCK_ACCESS_FS_READ_DIR
-  | LANDLOCK_ACCESS_FS_MAKE_REG);
-store64(&rule_attr + 8, path_fd);
-sys_landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
-    &rule_attr, 0);
-sys_close(path_fd);
+store64(&rule_attr, rights);
+store64(&rule_attr + 8, dir_fd);
+sys_landlock_add_rule(ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule_attr, 0);
+sys_close(dir_fd);
 
-# Apply. The calling thread (and any clone()'d children) can no
-# longer touch files outside /var/lib/audit. This cannot be relaxed.
-sys_landlock_restrict_self(ruleset_fd, 0);
+# Apply. The calling thread (and any clone()'d children) can no longer touch
+# files outside /var/lib/audit, and this cannot be relaxed. ⚠ The kernel refuses
+# it (-1) to a process without privileges that has not first given up gaining
+# any (PR_SET_NO_NEW_PRIVS, 38). Check the answer: refused means no sandbox.
+sys_prctl(38, 1, 0, 0, 0);
+if (sys_landlock_restrict_self(ruleset_fd, 0) != 0) {
+    # not sandboxed
+}
+sys_close(ruleset_fd);
 
 # After this point, patrastore_open(...) inside /var/lib/audit/ works.
 # patrastore_open(...) anywhere else fails with EACCES, and so does
