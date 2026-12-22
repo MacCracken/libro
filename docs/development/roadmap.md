@@ -4,12 +4,12 @@ Forward work only. Release detail lives in
 [CHANGELOG.md](../../CHANGELOG.md); doc currency lives in
 [`doc-health.md`](../doc-health.md).
 
-**Current release: 2.13.0** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
+**Current release: 2.14.0** (cyrius 6.7.24, sigil 3.14.9, patra 1.17.3).
 
 Every open item has a target version:
 
 - **2.11.x patches**: documentation, test hygiene and dependency tracking. No API change.
-- **2.14.0 – 2.18.0**: one theme per minor.
+- **2.15.0 – 2.18.0**: one theme per minor.
 - **2.x.x**: items blocked upstream. Each names its unblocker.
 
 The items were collected from this file, the four audit reports, the CHANGELOG's deferrals
@@ -40,36 +40,6 @@ Patch releases as upstream lands.
   CHANGELOG). 1.16.1–1.16.6 do not change it (2.11.1's A/B: −1.2% / −2.0%, ranges
   overlapping). The fix is on patra's roadmap.
 
-## 2.14.0 — Allocation
-
-- [ ] **A reusable scratch arena for the canonical hasher.** `alloc()` is the bump
-  allocator and is never reclaimed, so hashing cost is paid again on every verify of
-  every entry. Measured at 2.11.0:
-  - a 500-key object costs **×16** its size (5,281 B in, 89,472 B allocated);
-  - `{"service":"sshd"}` costs 176 B;
-  - `{}` costs 128 B, of which 112 B is `hasher_finalize_hex`.
-
-  2.10.0's inline path (16 keys or fewer) took the small-object case from 608 B. It left
-  about 64 B per number and 24 B per key. Raising `CJH_INLINE_KEYS` means going back to a
-  merge sort (2.10.0 notes). A per-call arena the emitters draw from and reset is a
-  structural change to how libro allocates. `test_canonical_hash_allocation_bounded`
-  (bound 40×) guards the regression either way.
-- [ ] **A ranged, allocator-aware read from the patra store.** The store's reads take no
-  offset or limit, and each copies every matching row into the global allocator:
-  - `patrastore_load_all`;
-  - `patrastore_query`, which filters after a full load;
-  - `patrastore_by_source`.
-
-  `memstore_load_page` and `chain_page` page in memory only. agnostic needs the newest
-  entries of the trail, paged. It works around the gap by keeping its newest 1024 entries
-  in fixed slots (agnostic ADR 0011), so its audit view cannot reach older ones.
-  `patrastore_load_page_a(a, s, offset, limit)` would let that copy go, into the caller's
-  arena. ⚠ patra has no `OFFSET` (checked at 1.17.3: `SELECT … LIMIT n` stops after n rows
-  and cannot skip), and `audit_entries` has no ordered key to page on, so this needs a
-  patra cursor (2.x.x below) or a schema change. 2.11.4's `patrastore_each` already walks
-  without copying, which covers verifying at open. patra 1.16.0 changed `LIMIT 0` to return
-  no rows, so the zero-limit case needs a test.
-
 ## 2.15.0 — Query
 
 - [ ] **RFC 6901 JSON Pointer queries** (`/entries/0/hash` etc.). Unblocked: `lib/bayan.cyr`
@@ -85,6 +55,19 @@ Patch releases as upstream lands.
 
 - [ ] **An explicit compaction tool**, driving `chain_apply_retention` and `chain_export`
   together for offline archival.
+- [ ] **An ordered column in `audit_entries`, for cheap pages and a bounded walk.**
+  `patrastore_load_page_a` (2.14.0) pays for every row before its page, so the newest page,
+  the one agnostic shows, costs a full read. `patrastore_each` and
+  `patrastore_verify_streamed` hold patra's whole result set, 2,560 B a row, for the walk:
+  253 MB peak at 100,000 entries. patra needs no change. Measured on 1.17.3 alone, 20,000
+  rows of libro's columns with an indexed `seq INT` added:
+  - the newest 50 take 0.09 ms, against 34 ms for the full read;
+  - the whole table reads in order 500 rows at a time, in 56 ms;
+  - an insert goes from 18.8 to 23.5 µs, without a sync;
+  - a range of 1,024 rows or more falls back to a full scan, so read in smaller ones.
+
+  It changes the table on disk. How a store that exists gets the column, and whether an
+  older libro can still append to it, are not worked out.
 - [ ] **Column-family-style secondary indexes in PatraStore.** Today there is one index
   per query shape (`patrastore_create_source_index`). A generic model would support
   consumer-defined indexes. patra's STR indexes (1.7+) are the building block.
@@ -129,14 +112,10 @@ first. Through 2.8.12 every preimage change broke every existing chain at once (
 
 ## 2.x.x — Blocked upstream
 
-- [ ] **A bounded walk of the patra store.** `patrastore_each` and
-  `patrastore_verify_streamed` (2.11.4) keep nothing, but `SELECT *` still holds patra's
-  whole result set, 2,560 B a row, for the length of the walk: 253 MB peak at 100,000
-  entries. **Unblocker: patra**, a row cursor (or `OFFSET` with an ordered key). The
-  ranged read above needs the same.
 - [ ] **TSAs that sign with ECDSA over SHA-512.** `ts_attestation_verify_tsa` (2.13.0)
   answers `TSA_UNSUPPORTED` for them: sigil's `cms_verify` takes ECDSA with SHA-256 and
-  SHA-384 only. FreeTSA is one (checked 2026-12-21). **Unblocker: sigil.**
+  SHA-384 only. FreeTSA is one (checked 2026-12-21). **Unblocker: sigil**, filed
+  2026-12-21 with a tested ten-line change.
 - [ ] **`[deps.sigil_tsa]` past 3.14.8.** From 3.14.9 sigil's `x509.cyr` and `cms.cyr` include
   `src/log.cyr`, a path a consumer does not have. Nothing is missing at 3.14.8: 3.14.9 added
   reasons to the log and changed no answer. **Unblocker: sigil**, the same `log.cyr` guard as

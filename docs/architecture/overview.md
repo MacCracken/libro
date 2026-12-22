@@ -31,7 +31,8 @@ libro (Cyrius library, single-file compilation)
 ├── chain_io       — chain_export / chain_import portable JSONL round-trip
 ├── patra_store    — SQL-backed backend via patra; prepared statements,
 │                    sync-mode controls, opt-in STR src_idx, append_batch,
-│                    a one-entry-at-a-time read (each / verify_streamed, 2.11.4)
+│                    a one-entry-at-a-time read (each / verify_streamed, 2.11.4),
+│                    page / query / by_source into a caller's allocator (2.14.0)
 ├── streaming      — MQTT-style pub/sub with `*` and `#` wildcards
 ├── proof_json     — Pretty-printed JSON emitter + lossless round-trip parser
 │                    (object-shape inclusion paths preserve side bit)
@@ -242,6 +243,14 @@ contract:
   cells, copying nothing; the load paths copy every field onto the
   global heap. patra's result set is still held for the walk (no
   cursor).
+- **`patrastore_load_page_a` / `patrastore_query_a` /
+  `patrastore_by_source_a`** (2.14.0) — the vec and the entries in the
+  caller's allocator, one block an entry (`entry_clone_a`). A page costs
+  as much as every row before it (the table has no ordered column).
+
+Hashing an entry keeps no memory, whatever its `details` (2.14.0). An
+object's key table is on the stack up to 16 keys and in freelist blocks
+beyond that, freed before the call returns.
 
 `patrastore_append` allocates nothing (2.11.4). Every read parses its
 SQL on the calling thread; the store caches no statement, because a

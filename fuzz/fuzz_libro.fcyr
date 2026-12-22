@@ -322,6 +322,7 @@ fn fuzz_patrastore_streamed(iterations) {
     var path = "/tmp/libro_fuzz_ps_stream.patra";
     var i = 0;
     var junk_verified = 0;
+    var al = arena_allocator(262144);
     while (i < iterations) {
         sys_unlink(path);
         sys_unlink("/tmp/libro_fuzz_ps_stream.patra.wal");
@@ -358,6 +359,20 @@ fn fuzz_patrastore_streamed(iterations) {
         }
         _fuzz_each_n = 0;
         patrastore_each(ps, &_fuzz_each_visit, 0);
+        # 2.14.0: the same cells copied into an arena, at any offset and limit.
+        var off = (load8(fuzz_bytes(1)) & 0xF) - 4;
+        var lim = (load8(fuzz_bytes(1)) & 0xF) - 4;
+        var page = patrastore_load_page_a(al, ps, off, lim);
+        if (libro_is_error(page) == 1) {
+            println("  FAIL: a page of random rows is an error");
+            return 1;
+        }
+        var pn = vec_len(page);
+        while (pn > 0) {
+            pn = pn - 1;
+            entry_verify(vec_get(page, pn));
+        }
+        reset_via(al);
         patrastore_close(ps);
         i = i + 1;
     }
@@ -366,6 +381,114 @@ fn fuzz_patrastore_streamed(iterations) {
     if (junk_verified != 0) {
         println("  FAIL: a store of random rows verified");
         return 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Fuzz: well-formed JSON through the canonical hasher (2.14.0)
+# ================================================================
+# Random bytes are almost never JSON, so fuzz_canonical_json_hash mostly exercises
+# the raw fallback. This builds documents that are: nested, with duplicate keys,
+# escapes and numbers. The digest must not depend on whether an object's key table
+# is on the stack or the freelist, and hashing must give every block back.
+
+var _fj_len = 0;
+
+fn _fj_put(buf, lit) {
+    var n = strlen(lit);
+    memcpy(buf + _fj_len, lit, n);
+    _fj_len = _fj_len + n;
+    return 0;
+}
+
+fn _fj_pick(n) { return (load8(fuzz_bytes(1)) & 0xFF) % n; }
+
+fn _fj_string(buf) {
+    _fj_put(buf, "\"");
+    var parts = _fj_pick(4);
+    while (parts > 0) {
+        var p = _fj_pick(8);
+        if (p == 0) { _fj_put(buf, "\\u0061"); }
+        elif (p == 1) { _fj_put(buf, "\\ud83d\\ude00"); }
+        elif (p == 2) { _fj_put(buf, "é"); }
+        elif (p == 3) { _fj_put(buf, "\\n"); }
+        elif (p == 4) { _fj_put(buf, "\\\""); }
+        elif (p == 5) { _fj_put(buf, "b"); }
+        else { _fj_put(buf, "a"); }
+        parts = parts - 1;
+    }
+    _fj_put(buf, "\"");
+    return 0;
+}
+
+fn _fj_value(buf, depth) {
+    var k = _fj_pick(8);
+    if (depth > 3 && k < 4) { k = 4 + k; }
+    if (k < 3) {
+        var n = _fj_pick(24);
+        if (depth > 0) { n = n % 4; }
+        _fj_put(buf, "{");
+        while (n > 0) {
+            _fj_string(buf);
+            _fj_put(buf, ":");
+            _fj_value(buf, depth + 1);
+            n = n - 1;
+            if (n > 0) { _fj_put(buf, ","); }
+        }
+        _fj_put(buf, "}");
+    } elif (k == 3) {
+        _fj_put(buf, "[");
+        _fj_value(buf, depth + 1);
+        _fj_put(buf, ",");
+        _fj_value(buf, depth + 1);
+        _fj_put(buf, "]");
+    }
+    elif (k == 4) { _fj_put(buf, "-12.50e1"); }
+    elif (k == 5) { _fj_put(buf, "1e2"); }
+    elif (k == 6) { _fj_put(buf, "null"); }
+    else { _fj_string(buf); }
+    return 0;
+}
+
+fn _fj_hash(doc, hex) {
+    var dg[32];
+    var h = hasher_new();
+    canonical_json_hash_str(doc, h);
+    hasher_finalize_hex_into(h, &dg, hex);
+    return 0;
+}
+
+fn fuzz_canonical_json_valid(iterations) {
+    var buf = alloc(65536);
+    var h1[72];
+    var h2[72];
+    var i = 0;
+    while (i < iterations) {
+        _fj_len = 0;
+        _fj_value(buf, 0);
+        var doc = str_new(buf, _fj_len);
+        if (canonical_json_is_valid(doc) == 0) {
+            println("  FAIL: the generator wrote JSON the validator refuses");
+            return 1;
+        }
+        fl_poison_enable();
+        var live = fl_live_count();
+        _fj_hash(doc, &h1);
+        CJH_INLINE_KEYS = 1;
+        _fj_hash(doc, &h2);
+        CJH_INLINE_KEYS = 16;
+        var kept = fl_live_count() - live;
+        fl_poison_disable();
+        if (memeq(&h1, &h2, 64) == 0) {
+            println("  FAIL: the digest depends on where the key table is");
+            return 1;
+        }
+        if (kept != 0) {
+            println("  FAIL: hashing kept a freelist block");
+            return 1;
+        }
+        i = i + 1;
     }
     return 0;
 }
@@ -532,6 +655,10 @@ fn main() {
 
     println("  fuzz_patrastore_streamed...");
     if (fuzz_patrastore_streamed(iters / 20) != 0) { return 1; }
+    println("  OK");
+
+    println("  fuzz_canonical_json_valid...");
+    if (fuzz_canonical_json_valid(iters * 5) != 0) { return 1; }
     println("  OK");
 
     println("  fuzz_ts_response...");

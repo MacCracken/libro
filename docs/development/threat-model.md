@@ -1,6 +1,6 @@
 # Libro Threat Model
 
-**Last updated:** 2026-12-21 (libro 2.13.0)
+**Last updated:** 2026-12-21 (libro 2.14.0)
 **Status:** Living document — updated on material change to trust
 boundaries or defended classes.
 
@@ -210,7 +210,7 @@ Two later classes in the same family are covered separately: T15
 file, or truncated input to crash or hang the parser / verifier.
 
 **Mitigation:**
-- Fuzz harness (`fuzz/fuzz_libro.fcyr`, 14 targets)
+- Fuzz harness (`fuzz/fuzz_libro.fcyr`, 15 targets)
   asserts no-crash on random inputs across `sha256`, `hex_decode`,
   `der_parse`, `entry_create`, `chain_ops`, `sig_verify`,
   `json_parse`, `topic_match`, `chain_import`,
@@ -230,6 +230,9 @@ file, or truncated input to crash or hang the parser / verifier.
   sort (2.8.11). Before that, ~130 KB of nested array opens crashed
   append and every later verify, and attacker-chosen keys cost
   O(n²) comparisons on every verify.
+- Hashing `details` keeps no memory (2.14.0). It left up to 16 times the
+  size of a large object on a heap that never frees, on every verify, so
+  one stored entry could grow a long-running verifier without limit.
 - Signature length and hex validity are checked for every
   algorithm, hybrid included, before anything reaches sigil
   (2.8.11 / 2.8.12); a malformed signature in an attacker-supplied
@@ -661,3 +664,5 @@ the truncated request nonce it exposed.
 
 2.13.0 (2026-12-21): T17 records the opt-in TSA signature check and
 what it leaves; the sigil TSA pin added to the supply chain.
+
+2.14.0 (2026-12-21): T5 records that hashing keeps no memory.

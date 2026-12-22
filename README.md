@@ -37,7 +37,7 @@ Consumers:
 - **Storage backends**
   - `MemoryStore` — in-memory with streaming verification
   - `FileStore` — append-only JSON Lines with flock locking
-  - `PatraStore` — SQL-backed via patra, indexed queries, a one-entry-at-a-time verify that keeps nothing
+  - `PatraStore` — SQL-backed via patra, indexed queries, a one-entry-at-a-time verify that keeps nothing, pages and queries into a caller's allocator
 - **Chain rotation** — archive old entries, link new chain to previous head
 - **Auto-rotation** — capacity-based rotation with overflow archive tracking
 - **Batch append** — `chain_append_batch` for N entries in one rotation check
@@ -59,8 +59,8 @@ Consumers:
 ## Coverage
 
 - **373 inline tests** across unit / integration / layout-invariant / gap coverage
-- **38 benchmarks** across three bench binaries (`libro_core` 21 + `libro_io` 14 + `libro_proof` 3)
-- **14 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, proof_from_json, patrastore_streamed, ts_response)
+- **41 benchmarks** across three bench binaries (`libro_core` 23 + `libro_io` 15 + `libro_proof` 3)
+- **15 fuzz targets** in a single harness (sha256, hex decode, DER, entry create, chain ops, sig verify, JSON parse, topic match, chain_import, filestore_verify_streamed, canonical_json_hash, canonical_json_valid, proof_from_json, patrastore_streamed, ts_response)
 - **CI history** — each run emits bench rows to `bench-history.csv` tagged with commit SHA, retained as a workflow artifact
 
 ## Quick Start
@@ -72,7 +72,7 @@ cyriusup install "$(grep -E '^cyrius[[:space:]]*=' cyrius.cyml | sed -E 's/.*"([
 # Build (DCE matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests (1096 assertions default / 1108 with -D LIBRO_TPM / 1146 with -D LIBRO_TSA, 0 failures expected)
+# Run tests (1213 assertions default / 1225 with -D LIBRO_TPM / 1263 with -D LIBRO_TSA, 0 failures expected)
 ./build/libro
 
 # Run benchmarks
@@ -80,7 +80,7 @@ CYRIUS_DCE=1 cyrius build benches/libro_core.bcyr  build/libro_bench_core  && ./
 CYRIUS_DCE=1 cyrius build benches/libro_io.bcyr    build/libro_bench_io    && ./build/libro_bench_io
 CYRIUS_DCE=1 cyrius build benches/libro_proof.bcyr build/libro_bench_proof && ./build/libro_bench_proof
 
-# Run fuzz (14 targets, no-crash assertions, ~10 s)
+# Run fuzz (15 targets, no-crash assertions, ~10 s)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && timeout 30 ./build/fuzz_libro
 ```
 
@@ -146,13 +146,13 @@ assert(chain_verify(restored) == 0, "round-trip preserves integrity");
 ## Project structure
 
 ```
-src/main.cyr             Entry point + 1096/1108/1146 inline tests (default / LIBRO_TPM / LIBRO_TSA)
+src/main.cyr             Entry point + 1213/1225/1263 inline tests (default / LIBRO_TPM / LIBRO_TSA)
 src/*.cyr                21 library modules + src/tpm_anchor.cyr and src/tsa_verify.cyr (opt-in)
-benches/libro_core.bcyr  18 core benchmarks (sha256/chain/merkle/sign/PQ/hybrid)
-benches/libro_io.bcyr    12 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
+benches/libro_core.bcyr  23 core benchmarks (sha256/chain/merkle/sign/PQ/hybrid)
+benches/libro_io.bcyr    15 i/o benchmarks (export/review/anchor/stream/filestore/patra perf)
 benches/libro_proof.bcyr  3 proof-path benchmarks (unsigned + signed + to_json)
 benches/bench_history.cyr Opt-in CSV history emitter (LIBRO_BENCH_HISTORY env var)
-fuzz/fuzz_libro.fcyr    1 harness, 14 fuzz targets
+fuzz/fuzz_libro.fcyr    1 harness, 15 fuzz targets
 dist/libro.cyr          Consumer distribution artifact (cyrius distlib, committed)
 lib/                    Vendored stdlib copies + sigil + patra bundles
 scripts/version-bump.sh Syncs VERSION + cyrius.cyml version field

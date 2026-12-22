@@ -595,12 +595,142 @@ fn test_chain_single() {
     assert(result == 0, "single entry chain is valid");
 }
 
-fn test_str_cmp() {
-    var a = str_from("alpha");
-    var b = str_from("beta");
-    assert(_str_cmp(a, b) < 0, "str_cmp alpha < beta");
-    assert(_str_cmp(b, a) > 0, "str_cmp beta > alpha");
-    assert(_str_cmp(a, a) == 0, "str_cmp equal");
+# Compare the first two strings of the JSON array `doc` as the hasher does.
+fn _t_cjk(doc) {
+    var n = strlen(doc);
+    var b = _cjh_skip_string(doc, 1, n) + 1;
+    var r = _cjk_cmp(doc, 1, b, n);
+    if (r < 0) { return 0 - 1; }
+    if (r > 0) { return 1; }
+    return 0;
+}
+
+fn test_canonical_key_order() {
+    assert_eq(_t_cjk("[\"alpha\",\"beta\"]"), 0 - 1, "key order: alpha before beta");
+    assert_eq(_t_cjk("[\"beta\",\"alpha\"]"), 1, "key order: and not the other way");
+    assert_eq(_t_cjk("[\"a\",\"a\"]"), 0, "key order: equal");
+    assert_eq(_t_cjk("[\"a\",\"aa\"]"), 0 - 1, "key order: a prefix first");
+    assert_eq(_t_cjk("[\"aa\",\"a\"]"), 1, "key order: a prefix first, reversed");
+    assert_eq(_t_cjk("[\"\",\"\\u0000\"]"), 0 - 1, "key order: empty before a NUL");
+    assert_eq(_t_cjk("[\"\\u0061b\",\"ab\"]"), 0, "key order: an escape is the character it spells");
+    assert_eq(_t_cjk("[\"\\u00e9\",\"é\"]"), 0, "key order: two bytes from one escape");
+    assert_eq(_t_cjk("[\"\\u00e9x\",\"éy\"]"), 0 - 1, "key order: and what follows them");
+    assert_eq(_t_cjk("[\"é\",\"\\u00e9\"]"), 0, "key order: the same the other way round");
+    assert_eq(_t_cjk("[\"éy\",\"\\u00e9x\"]"), 1, "key order: and what follows them there");
+    assert_eq(_t_cjk("[\"\\ud83d\\ude00\",\"\\ue000\"]"), 1, "key order: by bytes, so U+1F600 after U+E000");
+    assert_eq(_t_cjk("[\"z\",\"\\u00e9\"]"), 0 - 1, "key order: bytes are unsigned");
+    assert_eq(_t_cjk("[\"\\\"\",\"\\\\\"]"), 0 - 1, "key order: an escaped quote is not the end");
+}
+
+# ⚠ 2.14.0: THE DIGEST, PINNED BY ANOTHER IMPLEMENTATION. Each expected value is the
+# SHA-256 of the document's canonical form as a Python program wrote it from ADR
+# 0007, not something libro printed. A change here breaks every chain ever stored.
+# The release that added this hashed 85,034 generated documents both ways.
+fn _t_gold(doc, want) {
+    var s = str_from(doc);
+    assert(str_eq(_t_cjh_s(s), str_from(want)) == 1, doc);
+    var saved = CJH_INLINE_KEYS;
+    CJH_INLINE_KEYS = 1;
+    assert(str_eq(_t_cjh_s(s), str_from(want)) == 1, "canonical JSON: the same from the freelist");
+    CJH_INLINE_KEYS = saved;
+}
+
+# A number of `n` nines, hashed.
+fn _t_nines(n) {
+    var b = alloc(n + 1);
+    memset(b, 57, n);
+    return _t_cjh_s(str_new(b, n));
+}
+
+# The decoder other readers share, with no validator in front of it.
+fn test_json_str_decode_escapes() {
+    var ok = "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u07ff\\u0800\\ud83d\\ude00z\" tail";
+    var s, after = json_str_decode(ok, 0, strlen(ok));
+    assert(s != 0, "decode: every escape");
+    if (s != 0) {
+        assert(str_eq(hex_encode_str(str_data(s), str_len(s)),
+            str_from("225c2f080c0a0d0941dfbfe0a080f09f98807a")) == 1, "decode: to UTF-8 bytes");
+        assert_eq(after, strlen(ok) - 5, "decode: and stops after the closing quote");
+    }
+    var bad = vec_new();
+    vec_push(bad, "\"\\ude00\"");
+    vec_push(bad, "\"\\ud83d\"");
+    vec_push(bad, "\"\\ud83dx\"");
+    vec_push(bad, "\"\\ud83d\\u0041\"");
+    vec_push(bad, "\"\\u12g4\"");
+    vec_push(bad, "\"\\u12\"");
+    vec_push(bad, "\"\\q\"");
+    vec_push(bad, "\"open");
+    vec_push(bad, "\"\\");
+    vec_push(bad, "x");
+    var refused = 0;
+    var i = 0;
+    while (i < vec_len(bad)) {
+        var t = vec_get(bad, i);
+        var r, p = json_str_decode(t, 0, strlen(t));
+        if (r == 0) { refused += 1; }
+        i += 1;
+    }
+    assert_eq(refused, vec_len(bad), "decode: lone surrogates, bad escapes and open strings are refused");
+}
+
+fn test_canonical_json_golden() {
+    _t_gold("\"\\u007f\\u0080\\u07ff\\u0800\\uffff\"",
+      "17aeaaa71cd37af6775891ac27ac313a84be43af9293146c29d149dea61e0a19");
+    # The most digits a number may have, and one more, which hashes as raw bytes.
+    assert(str_eq(_t_nines(1024),
+        str_from("9fff425edf058b960f3274d0cec021f956ca5b06ddef64bd5bca9c410a141fcc")) == 1,
+      "canonical JSON: 1024 digits");
+    assert(str_eq(_t_nines(1025),
+        str_from("12b8e4f26276bbb91b8bc4c68c7508974b73418799d707bd6970771b82e17431")) == 1,
+      "canonical JSON: 1025 digits");
+    _t_gold("{}",
+      "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+    _t_gold("[]",
+      "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945");
+    _t_gold("{\"b\":2,\"a\":1}",
+      "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777");
+    _t_gold("{\"a\":1,\"a\":2,\"A\":3}",
+      "e60f870a665d70bb5abc405eae85d8a20a476fe4fa5688bc63023ef84e5bbc06");
+    _t_gold("{\"\\u0062\":1,\"a\":2,\"\\u0061b\":3}",
+      "bb0dcab3e5881d80e3cd5ff7bd13abd649ba7853fc0332e4f59cdf3ef10efb99");
+    _t_gold("{\"aa\":1,\"a\":2,\"\":3,\"ab\":4}",
+      "5c2a61e4c71145fb2f560bf1b3f2906804d2ac025ad2ef4f48bcf0a91db77e1e");
+    _t_gold("{\"\\ud83d\\ude00\":1,\"\\ue000\":2,\"z\":3}",
+      "4e0b14610fd5fd7bde831683e785586902fdd690395eb7780536ce0c7f4e0e81");
+    _t_gold("{\"\\u00e9\":1,\"e\\u0301\":2,\"é\":3}",
+      "ea9f616d9fcbe331f59e7646222168f0470fb970fa964262b49b5967522feba4");
+    _t_gold("[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0001\\u001f\\u007f\"]",
+      "8fa2f8c45e037df95bb07a7d994f9101668583b2d27232532c41c26a487472ec");
+    _t_gold("[\"\\u0022\\u005c\\u002f\\u0008\"]",
+      "51c6e801eaa072acee615e1b5bb280525073b972289edcd8f0422ad796518d35");
+    _t_gold("\"\\ud83d\\ude00😀\"",
+      "670b25e50032f04315892aa44b4128eb99c6eae4db83315554756b82b28d735e");
+    _t_gold("[1,1.0,1e0,10e-1,0.1e1,100e-2]",
+      "5df95ea1d422bf97f61d1c604a8217a59dfeae3bf639a6c9125e8859d7412243");
+    _t_gold("[-0,0.0,-0.000,0e5,0E-9]",
+      "fd76db5c8ad0929aeca788d3e83adb863069b1dc11c4c707e9c14286388dc970");
+    _t_gold("[1e20,1.5e3,-12.340e1,0.000120,123456789012345678901234567890.10]",
+      "0e67084aeb770bb42c09d347b977229e62892496c5b696783e644bb218591f3c");
+    _t_gold("[1e1023,1e-1023]",
+      "310c081b94b7402f2cbeab821bddbc58326329c5853ce70b177b46090bd97886");
+    _t_gold("1e1024",
+      "5f71a371a77424aca7555d48447f9bf1f21f7da791f50691bdb85b6de52abbf0");
+    _t_gold("{\"k\":{\"b\":[{\"y\":null,\"x\":true}],\"a\":false}}",
+      "b0e7afc2e4f1fa341074eef1fc093337407f62be2da74125497b0e09993aedf5");
+    _t_gold("{\"a\" 1}",
+      "e3dc73e1544a86462ae7f8fc293300768a7efd66c1b0b51a1ab5a7d4f2350262");
+    _t_gold("{\"a\":\"\\ud83d\"}",
+      "b4fda43a8e7859fc8a4bb97f78edaf91002c57d8dec5e748759b5c913a1c8675");
+    _t_gold(" { \"a\" : [ 1 , \"x\" ] } ",
+      "5e49f471d8b615a8ae0ecf0a53dbe2f5f617abb2dfe6246974aa6e4bdeb89725");
+    _t_gold("{\"k00\":0,\"k07\":1,\"k14\":2,\"k04\":3,\"k11\":4,\"k01\":5,\"k08\":6,\"k15\":7,\"k"
+      + "05\":8,\"k12\":9,\"k02\":10,\"k09\":11,\"k16\":12,\"k06\":13,\"k13\":14,\"k03\":15,"
+      + "\"k10\":16}",
+      "5ead776c38af82a72c192e8b08e9b9e4b842a9a14711320599551fa30653db57");
+    _t_gold("{\"k00\":0,\"k07\":1,\"k14\":2,\"k05\":3,\"k12\":4,\"k03\":5,\"k10\":6,\"k01\":7,\"k"
+      + "08\":8,\"k15\":9,\"k06\":10,\"k13\":11,\"k04\":12,\"k11\":13,\"k02\":14,\"k09\":15}",
+      "d861d5e6ebaf672d8cb3669a90ec96d1313cd88d72da473143ac67265ec0451f");
 }
 
 # ================================================================
@@ -775,20 +905,18 @@ fn test_chain_append_nokeep() {
     assert(str_eq(entry_prev_hash(zafter), zh) == 1,
       "nokeep: prev-link survives the reused hash buffer");
 
-    # ⚠ THE INLINE AND SPILL PATHS MUST PRODUCE THE SAME DIGEST.
+    # ⚠ THE DIGEST MUST NOT DEPEND ON WHERE THE KEY TABLE IS.
     #
-    # _cjh_emit_object collects up to CJH_INLINE_KEYS keys in stack arrays and
-    # promotes to vecs beyond that. Those are two different code paths through
-    # a TAMPER-EVIDENCE PREIMAGE: if they ever disagree by one byte, chains
+    # _cjh_emit_object keeps up to CJH_INLINE_KEYS keys on the stack and moves to
+    # the freelist beyond that. If the two ever disagree by one byte, chains
     # written on one side of the boundary stop verifying on the other, and the
-    # boundary is a key count nobody watches. Both sorts are stable under the
-    # same comparator so they are permutation-identical by construction — but
-    # "by construction" is exactly the kind of claim this repo has had refuted
-    # before, so hash the SAME documents both ways and compare.
+    # boundary is a key count nobody watches. One sort serves both since 2.14.0,
+    # but "the same by construction" is exactly the kind of claim this repo has
+    # had refuted before, so hash the SAME documents both ways and compare.
     #
-    # Setting the global to 0 forces every object to spill, including nested
-    # and empty ones. Only LOWERING it is safe (_cjh_emit_object clamps the
-    # other direction, since raising it would overrun four stack buffers).
+    # 0 is clamped to 1, which moves every object of two keys or more. Only
+    # LOWERING it is safe (_cjh_emit_object clamps the other direction, since
+    # raising it would overrun the stack buffers).
     var cj_saved = CJH_INLINE_KEYS;
     var cj_docs = vec_new();
     vec_push(cj_docs, str_from("{}"));
@@ -1675,40 +1803,46 @@ fn test_canonical_surrogate_pairs() {
       "a high surrogate not followed by an escape is rejected");
 }
 
-# The canonical hasher must not allocate a hundred times its input.
-#
-# alloc() is the BUMP allocator — never reclaimed — and entry_compute_hash
-# runs on every verify of every entry, so an amplification factor here is a
-# permanent per-verify memory cost. 2.8.12's number normalizer originally
-# took a fixed 1032-byte buffer per NUMBER, measured at 1.19 MB of bump for a
-# 10 KB details (110x). Right-sizing it brought that to ~174 KB (16x).
-fn test_canonical_hash_allocation_bounded() {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "{");
-    var i = 0;
-    while (i < 500) {
-        if (i > 0) { str_builder_add_cstr(sb, ","); }
-        str_builder_add_cstr(sb, "\"k");
-        str_builder_add(sb, str_from_int(i));
-        str_builder_add_cstr(sb, "\":");
-        str_builder_add(sb, str_from_int(i));
-        i += 1;
-    }
-    str_builder_add_cstr(sb, "}");
-    var det = str_builder_build(sb);
-    var n = str_len(det);
-
-    var before = alloc(1);
+# Bump-heap bytes and freelist blocks that hashing `doc` keeps, added together.
+fn _t_hash_keeps(doc) {
+    var dg[32];
+    var hx[72];
+    var a0 = alloc_used();
+    var n0 = _t_fl_live_begin();
     var h = hasher_new();
-    canonical_json_hash_str(det, h);
-    hasher_finalize_hex(h);
-    var used = alloc(1) - before;
+    canonical_json_hash_str(doc, h);
+    hasher_finalize_hex_into(h, &dg, &hx);
+    var blocks = _t_fl_live_end(n0);
+    return alloc_used() - a0 + blocks;
+}
 
-    # 40x the input is generous headroom over the ~16x measured, and still
-    # catches a return to the 110x regime.
-    assert(used < n * 40,
-      "canonical hashing allocates well under 40x the details size");
-    assert(used > 0, "the measurement is not vacuous");
+# 2.14.0: hashing keeps NOTHING, whatever the document. It was 16 times the size of
+# a large object (2.8.11 had brought that down from 110), on every verify of every
+# entry; the test here bounded it at 40.
+fn test_canonical_hash_keeps_nothing() {
+    assert_eq(_t_hash_keeps(str_from("{}")), 0, "hash keeps nothing: an empty object");
+    assert_eq(_t_hash_keeps(str_from("{\"service\":\"sshd\",\"pid\":412}")), 0, "hash keeps nothing: an audit entry");
+    assert_eq(_t_hash_keeps(str_from("[1,-2.50,3e5,0.001,1e300]")), 0, "hash keeps nothing: numbers");
+    assert_eq(_t_hash_keeps(str_from("[\"plain\",\"\\u00e9\\n\"]")), 0, "hash keeps nothing: strings");
+    assert_eq(_t_hash_keeps(str_from("not json")), 0, "hash keeps nothing: the raw fallback");
+    assert_eq(_t_hash_keeps(_t_obj_n(16, 1)), 0, "hash keeps nothing: 16 keys, on the stack");
+    assert_eq(_t_hash_keeps(_t_obj_n(17, 1)), 0, "hash keeps nothing: 17, one move to the freelist");
+    assert_eq(_t_hash_keeps(_t_obj_n(33, 1)), 0, "hash keeps nothing: 33, two moves");
+    # Large objects inside large objects: a block per level, all given back.
+    var saved = CJH_INLINE_KEYS;
+    CJH_INLINE_KEYS = 1;
+    var nest = "{\"a\":{\"b\":1,\"c\":{\"d\":1,\"e\":2,\"f\":3}},\"g\":[{\"h\":1,\"i\":2}]}";
+    assert_eq(_t_hash_keeps(str_from(nest)), 0, "hash keeps nothing: nested");
+    CJH_INLINE_KEYS = saved;
+
+    # And so nothing an entry's verify does depends on its details.
+    var e = entry_new(SEV_INFO, str_from("s"), str_from("a"), _t_obj_n(40, 1), str_from(""));
+    var a0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    var ok = entry_verify(e);
+    assert_eq(_t_fl_live_end(n0), 0, "hash keeps nothing: verifying 40 keys keeps no block");
+    assert_eq(alloc_used() - a0, 0, "hash keeps nothing: nor any heap");
+    assert_eq(ok, 1, "hash keeps nothing: and it verifies");
 }
 
 fn test_canonical_json_validator() {
@@ -5599,6 +5733,160 @@ fn test_patrastore_keeps_no_freelist_block() {
     sys_unlink("/tmp/libro_test_ps_fl.patra.wal");
 }
 
+# ================================================================
+# Store reads into the caller's allocator (2.14.0)
+# ================================================================
+
+fn test_entry_clone_a() {
+    var al = arena_allocator(65536);
+    var ar = allocator_state(al);
+    var e = entry_new(SEV_ERROR, str_from("svc"), str_from("act"), str_from("{\"a\":1}"), str_from("abc"));
+    entry_with_agent(e, str_clone(str_from("agent-7")));
+    var g0 = alloc_used();
+    var u0 = arena_used(ar);
+    var c = entry_clone_a(al, e);
+    assert(c != 0, "clone: a copy");
+    assert_eq(alloc_used() - g0, 0, "clone: nothing from the global heap");
+    var size = arena_used(ar) - u0;
+    assert_eq(entry_verify(c), 1, "clone: it verifies");
+    assert(str_eq(entry_hash(c), entry_hash(e)) == 1, "clone: the same hash");
+    assert(str_eq(entry_agent_id(c), str_from("agent-7")) == 1, "clone: the agent");
+    assert_eq(entry_severity(c), SEV_ERROR, "clone: the severity");
+    # Every string is inside the block, boxes and bytes.
+    var inside = 0;
+    var f = 16;
+    while (f <= 80) {
+        var box = load64(c + f);
+        if (box > c && box + 16 <= c + size) {
+            if (str_data(box) > c && str_data(box) + str_len(box) < c + size) { inside += 1; }
+        }
+        f = _entry_next_str(f);
+    }
+    assert_eq(inside, 8, "clone: nothing in it points outside its block");
+    # The original can change underneath it.
+    memset(str_data(entry_agent_id(e)), 120, 1);
+    entry_set_details(e, str_from("{}"));
+    assert_eq(entry_verify(c), 1, "clone: the original's strings are not shared");
+
+    var p = entry_new(SEV_INFO, str_from("s"), str_from("a"), str_from(""), str_from(""));
+    var q = entry_clone_a(al, p);
+    assert(entry_agent_id(q) == 0, "clone: no agent stays none");
+    assert_eq(str_len(entry_details(q)), 0, "clone: empty details stay empty");
+    assert_eq(entry_verify(q), 1, "clone: and it verifies");
+    assert_eq(entry_verify(entry_clone_a(0, p)), 1, "clone: a = 0 is the global heap");
+    assert(entry_clone_a(al, 0) == 0, "clone: no entry");
+    assert(entry_clone_a(arena_allocator(64), p) == 0, "clone: an allocator that refuses");
+}
+
+# 1 when `got` holds exactly entries [from, from + n) of `all`, each verifying.
+fn _t_page_is(got, all, from, n) {
+    if (libro_is_error(got) == 1) { return 0; }
+    if (vec_len(got) != n) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var e = vec_get(got, i);
+        var w = vec_get(all, from + i);
+        if (str_eq(entry_hash(e), entry_hash(w)) == 0) { return 0; }
+        if (entry_verify(e) == 0) { return 0; }
+        if ((entry_agent_id(e) == 0) != (entry_agent_id(w) == 0)) { return 0; }
+        i += 1;
+    }
+    return 1;
+}
+
+fn test_patrastore_reads_into_an_allocator() {
+    var path = "/tmp/libro_test_ps_page.patra";
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_test_ps_page.patra.wal");
+    var ps = patrastore_open(str_from(path));
+    patrastore_set_sync_mode(ps, PATRA_SYNC_BATCH);
+    var c = chain_new_streaming();
+    var i = 0;
+    while (i < 25) {
+        var src = str_from("even");
+        if (i % 2 == 1) { src = str_from("odd"); }
+        var e = 0;
+        if (i % 5 == 0) {
+            e = chain_append_with_agent(c, SEV_ERROR, src, str_from("a"), str_from("{\"n\":1}"), str_from("agent"));
+        } else {
+            e = chain_append(c, SEV_INFO, src, str_from("a"), str_from(""));
+        }
+        patrastore_append(ps, e);
+        i += 1;
+    }
+    patrastore_flush(ps);
+    var all = patrastore_load_all(ps);
+    assert_eq(vec_len(all), 25, "page: (precondition) 25 entries stored");
+    var al = arena_allocator(1048576);
+
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 0, 10), all, 0, 10), 1, "page: the first ten");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 10, 10), all, 10, 10), 1, "page: the next ten");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 20, 10), all, 20, 5), 1, "page: the last, short");
+    var newest = patrastore_load_page_a(al, ps, patrastore_len(ps) - 3, 3);
+    assert_eq(_t_page_is(newest, all, 22, 3), 1, "page: the newest three");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 24, 1), all, 24, 1), 1, "page: the last entry alone");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 25, 10), all, 0, 0), 1, "page: past the end is empty");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 0, 0), all, 0, 0), 1, "page: limit 0 is empty");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 5, 0 - 1), all, 0, 0), 1, "page: a negative limit is empty");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 0, 0 - 1), all, 0, 0), 1, "page: at the start too");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 0 - 5, 3), all, 0, 3), 1, "page: a negative offset is 0");
+    var big = 0x7FFFFFFFFFFFFFFF;
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, 7, big), all, 7, 18), 1, "page: a huge limit does not wrap");
+    assert_eq(_t_page_is(patrastore_load_page_a(al, ps, big, big), all, 0, 0), 1, "page: nor does a huge offset");
+    assert_eq(_t_page_is(patrastore_load_page_a(0, ps, 3, 4), all, 3, 4), 1, "page: a = 0 is the global heap");
+
+    # The copies outlive patra's result set, which is where they were read from.
+    var kept = patrastore_load_page_a(al, ps, 0, 25);
+    patrastore_load_page_a(al, ps, 12, 13);
+    assert_eq(_t_page_is(kept, all, 0, 25), 1, "page: later reads leave it alone");
+
+    # The filter and the source reads agree with the ones they mirror.
+    var f = query_new();
+    query_severity(f, SEV_ERROR);
+    var q1 = patrastore_query(ps, f);
+    var q2 = patrastore_query_a(al, ps, f);
+    assert_eq(vec_len(q1), 5, "query: five errors");
+    assert_eq(_t_page_is(q2, q1, 0, 5), 1, "query_a: the same five");
+    assert(str_eq(entry_hash(vec_get(q1, 1)), entry_hash(vec_get(all, 5))) == 1, "query: in the store's order");
+    assert_eq(_t_page_is(patrastore_query_a(al, ps, 0), all, 0, 25), 1, "query_a: no filter is everything");
+    var odd = str_from("odd");
+    var s1 = patrastore_by_source(ps, odd);
+    assert_eq(vec_len(s1), 12, "by_source: twelve");
+    assert_eq(_t_page_is(patrastore_by_source_a(al, ps, odd), s1, 0, 12), 1, "by_source_a: the same twelve");
+
+    # Nothing kept but what is in the arena, on success or refusal.
+    reset_via(al);
+    var g0 = alloc_used();
+    var n0 = _t_fl_live_begin();
+    patrastore_load_page_a(al, ps, 5, 10);
+    patrastore_query_a(al, ps, f);
+    patrastore_by_source_a(al, ps, odd);
+    assert_eq(_t_fl_live_end(n0), 0, "reads: no freelist block kept");
+    assert_eq(alloc_used() - g0, 0, "reads: no global heap used");
+    var tiny = arena_allocator(1500);
+    n0 = _t_fl_live_begin();
+    var no = patrastore_load_page_a(tiny, ps, 0, 25);
+    var live = _t_fl_live_end(n0);
+    assert_eq(_t_err_code(no), LIBRO_ERR_STORE, "reads: an allocator that runs out is an error, not a short page");
+    assert_eq(live, 1, "reads: and leaves only the error object");
+
+    # patrastore_query copies its matches, not the store: 5 of 25.
+    g0 = alloc_used();
+    patrastore_query(ps, f);
+    var few = alloc_used() - g0;
+    g0 = alloc_used();
+    patrastore_load_all(ps);
+    assert(few * 3 < alloc_used() - g0, "query: the rows that do not match are not copied");
+
+    assert_eq(_t_err_code(patrastore_load_page_a(al, 0, 0, 1)), LIBRO_ERR_STORE, "page: no store is an error");
+    assert_eq(_t_err_code(patrastore_query_a(al, 0, f)), LIBRO_ERR_STORE, "query_a: no store is an error");
+    assert_eq(_t_err_code(patrastore_by_source_a(al, 0, odd)), LIBRO_ERR_STORE, "by_source_a: no store is an error");
+    assert_eq(vec_len(patrastore_query(0, f)), 0, "query: no store is empty, as before");
+    patrastore_close(ps);
+    sys_unlink(path);
+    sys_unlink("/tmp/libro_test_ps_page.patra.wal");
+}
+
 fn test_patrastore_query() {
     sys_unlink("/tmp/libro_test_ps4.patra");
     var ps = patrastore_open(str_from(
@@ -6155,7 +6443,9 @@ fn main() {
     test_uuid_v4_without_getrandom();
 
     test_group("String comparison");
-    test_str_cmp();
+    test_canonical_key_order();
+    test_canonical_json_golden();
+    test_json_str_decode_escapes();
 
     test_group("Entry");
     test_entry_create();
@@ -6228,7 +6518,7 @@ fn main() {
     test_canonical_numbers_normalized();
     test_canonical_extreme_exponent_rejected();
     test_canonical_surrogate_pairs();
-    test_canonical_hash_allocation_bounded();
+    test_canonical_hash_keeps_nothing();
     test_canonical_json_validator();
     test_canonical_json_depth_cap();
     test_entry_malformed_details_still_tamper_evident();
@@ -6418,6 +6708,8 @@ fn main() {
     test_patrastore_streamed_read();
     test_hashing_keeps_no_freelist_block();
     test_patrastore_keeps_no_freelist_block();
+    test_entry_clone_a();
+    test_patrastore_reads_into_an_allocator();
     test_patrastore_query();
     test_patrastore_by_source();
     test_patrastore_transaction();

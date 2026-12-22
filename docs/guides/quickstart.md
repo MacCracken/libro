@@ -26,7 +26,7 @@ cd libro
 # Build (CYRIUS_DCE=1 matches CI/release)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro
 
-# Run tests — expect "1096 passed, 0 failed"
+# Run tests — expect "1213 passed, 0 failed"
 ./build/libro
 ```
 
@@ -274,5 +274,5 @@ if (libro_is_error(verified) == 1) { println(error_msg(verified)); }
 # PatraStore — patra-backed SQL
 var ps = patrastore_open(str_from("audit.db"));
 patrastore_append(ps, entry);
-var rows = patrastore_query(ps, q);                 # uses SQL WHERE
+var rows = patrastore_query(ps, q);                 # reads every row, keeps the matches
 ```

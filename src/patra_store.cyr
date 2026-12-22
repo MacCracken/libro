@@ -655,9 +655,120 @@ fn patrastore_verify_streamed(s) {
 # Query
 # ================================================================
 
+# 2.14.0: judges each row where it lies and copies only the matches. It loaded the
+# whole store onto the global heap first, every row of it for good, to return a few.
 fn patrastore_query(s, filter) {
-    var entries = patrastore_load_all(s);
-    return query_apply(filter, entries);
+    var entries = vec_new();
+    if (s == 0) { return entries; }
+    var rs = patra_query(load64(s), _ps_select_sql);
+    if (rs == 0) {
+        sakshi_error("patrastore: select failed", 25);
+        return entries;
+    }
+    var blk[248];
+    var n = patra_result_count(rs);
+    var i = 0;
+    while (i < n) {
+        if (query_matches(filter, _ps_row_into(rs, i, &blk, &blk + 88)) == 1) {
+            vec_push(entries, _patrastore_row_to_entry(rs, i));
+        }
+        i += 1;
+    }
+    patra_result_free(rs);
+    return entries;
+}
+
+# ================================================================
+# Reads into the caller's allocator (2.14.0)
+# ================================================================
+#
+# The reads above put every entry they return on the global heap, which never frees.
+# These put the vec and the entries in Allocator `a`, each entry one block
+# (`entry_clone_a`), so a request handler gives it all back by resetting its arena.
+# `a` 0 is the global heap. They return a vec, or an error object (check with
+# `libro_is_error`): LIBRO_ERR_STORE when the store cannot be read or `a` runs out.
+# What `a` had handed out by then stays taken until it is reset.
+#
+# ⚠ patra still builds its own result set for each read and frees it at the end:
+# 2,560 bytes for every row it selects (see "Streaming read" above).
+
+# Copy rows [from, to) of `rs` that match `filter` (0: all of them) into a vec in
+# `a`. Frees `rs`.
+fn _ps_collect_a(a, rs, from, to, filter) {
+    if (a == 0) { a = default_alloc(); }        # vec_new_a needs one
+    var n = patra_result_count(rs);
+    if (to > n) { to = n; }
+    var out = vec_new_a(a);
+    var refused = 0;
+    if (out == 0) { refused = 1; }
+    var blk[248];
+    var i = from;
+    while (i < to && refused == 0) {
+        var e = _ps_row_into(rs, i, &blk, &blk + 88);
+        var want = 1;
+        if (filter != 0) { want = query_matches(filter, e); }
+        if (want == 1) {
+            var kept = entry_clone_a(a, e);
+            if (kept == 0) { refused = 1; }
+            elif (vec_push_a(a, out, kept) < 0) { refused = 1; }
+        }
+        i += 1;
+    }
+    patra_result_free(rs);
+    if (refused == 1) {
+        sakshi_error("patrastore: the allocator refused a row", 39);
+        return error_new(LIBRO_ERR_STORE, "patrastore: allocator refused");
+    }
+    return out;
+}
+
+fn _ps_read_failed() {
+    sakshi_error("patrastore: select failed", 25);
+    return error_new(LIBRO_ERR_STORE, "patrastore: query failed");
+}
+
+# Rows past this are out of any store's reach, and keep offset + limit from wrapping.
+var _PS_PAGE_END = 1000000000000000;
+
+# Entries `offset` to `offset + limit - 1` of the store, from 0 in the order they
+# were appended, in `a`. Fewer when the store ends first, none past its end. A
+# negative offset is 0; a limit below 1 is no entries. For the newest `limit`, take
+# `offset` from patrastore_len.
+#
+# ⚠ A page costs as much as every row before it. audit_entries has no ordered INT
+# column for a patra index to find a position by, so this asks for the first
+# offset + limit rows and copies out the last of them: cheap near the start, and the
+# whole table for the newest page.
+fn patrastore_load_page_a(a, s, offset, limit) {
+    if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
+    if (offset < 0) { offset = 0; }
+    if (limit < 0) { limit = 0; }
+    # Past any offset beyond the end this is negative, and the page is empty.
+    if (limit > _PS_PAGE_END - offset) { limit = _PS_PAGE_END - offset; }
+    # "SELECT * FROM audit_entries LIMIT " and up to 16 digits.
+    var sql[64];
+    memcpy(&sql, "SELECT * FROM audit_entries LIMIT ", 34);
+    var dn = fmt_int_buf(offset + limit, &sql + 34);
+    store8(&sql + 34 + dn, 0);
+    var rs = patra_query(load64(s), &sql);
+    if (rs == 0) { return _ps_read_failed(); }
+    return _ps_collect_a(a, rs, offset, offset + limit, 0);
+}
+
+# `patrastore_query` in `a`. A `filter` of 0 matches everything.
+fn patrastore_query_a(a, s, filter) {
+    if (s == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store"); }
+    var rs = patra_query(load64(s), _ps_select_sql);
+    if (rs == 0) { return _ps_read_failed(); }
+    return _ps_collect_a(a, rs, 0, patra_result_count(rs), filter);
+}
+
+# `patrastore_by_source` in `a`: through the index on `src`, when there is one.
+fn patrastore_by_source_a(a, s, source) {
+    if (s == 0 || source == 0) { return error_new(LIBRO_ERR_STORE, "patrastore: no store or source"); }
+    var rs = _ps_select_source(load64(s), source);
+    if (rs == 0) { return _ps_read_failed(); }
+    return _ps_collect_a(a, rs, 0, patra_result_count(rs), 0);
 }
 
 # ================================================================
@@ -675,18 +786,21 @@ fn patrastore_query(s, filter) {
 #   * `source` reaches here from consumer-supplied and stored data.
 # Now bound, like the write path: the value is compared as bytes and never
 # reparsed as SQL, so no escaping is involved at all.
-fn patrastore_by_source(s, source) {
-    if (s == 0 || source == 0) { return vec_new(); }
-    var db = load64(s);
-    var st = patra_prepare(db,
-      "SELECT * FROM audit_entries WHERE src = ?");
+fn _ps_select_source(db, source) {
+    var st = patra_prepare(db, "SELECT * FROM audit_entries WHERE src = ?");
     if (st == 0) {
         sakshi_error("patrastore: by_source prepare failed", 36);
-        return vec_new();
+        return 0;
     }
     patra_bind_text(st, 0, str_data(source), str_len(source));
     var rs = patra_query_prepared(db, st);
     patra_finalize(st);
+    return rs;
+}
+
+fn patrastore_by_source(s, source) {
+    if (s == 0 || source == 0) { return vec_new(); }
+    var rs = _ps_select_source(load64(s), source);
     if (rs == 0) { return vec_new(); }
 
     var entries = vec_new();

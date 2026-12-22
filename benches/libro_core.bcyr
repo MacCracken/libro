@@ -130,6 +130,24 @@ fn bench_entry_hash(ignored) {
     return 0;
 }
 
+# 2.14.0: canonical JSON, which `{}` hardly exercises. A typical audit detail, and an
+# object past the 16 keys that fit on the stack.
+var _b_json_small = 0;
+var _b_json_big = 0;
+
+fn _b_hash_json(doc) {
+    var dg[32];
+    var hx[72];
+    var h = hasher_new();
+    canonical_json_hash_str(doc, h);
+    hasher_finalize_hex_into(h, &dg, &hx);
+    return 0;
+}
+
+fn bench_json_small(ignored) { return _b_hash_json(_b_json_small); }
+
+fn bench_json_big(ignored) { return _b_hash_json(_b_json_big); }
+
 fn bench_merkle_build(ignored) {
     merkle_build(_b_entries);
     return 0;
@@ -313,6 +331,26 @@ fn main() {
     var b2 = bench_new("entry_hash");
     bench_run(b2, &bench_entry_hash, 1000);
     vec_push(benches, b2);
+
+    _b_json_small = str_from("{\"service\":\"sshd\",\"pid\":412,\"event\":\"start\"}");
+    var jb = str_builder_new();
+    str_builder_add_cstr(jb, "{\"k0\":0");
+    var jn = 1;
+    while (jn < 500) {
+        str_builder_add_cstr(jb, ",\"k");
+        str_builder_add(jb, str_from_int((jn * 7) % 500));
+        str_builder_add_cstr(jb, "\":");
+        str_builder_add(jb, str_from_int(jn));
+        jn += 1;
+    }
+    str_builder_add_cstr(jb, "}");
+    _b_json_big = str_builder_build(jb);
+    var b2s = bench_new("canonical_json_small");
+    bench_run(b2s, &bench_json_small, 10000);
+    vec_push(benches, b2s);
+    var b2b = bench_new("canonical_json_500_keys");
+    bench_run(b2b, &bench_json_big, 200);
+    vec_push(benches, b2b);
 
     var b3 = bench_new("chain_append_100");
     bench_run(b3, &bench_chain_append, 10);

@@ -200,7 +200,7 @@ stdlib = [ "...", "slice" ]
 
 [deps.libro]
 git = "https://github.com/MacCracken/libro.git"
-tag = "2.13.0"
+tag = "2.14.0"
 modules = ["dist/libro.cyr", "src/tsa_verify.cyr"]
 
 [deps.sigil_tsa]
@@ -681,6 +681,42 @@ Neither keeps anything once it returns. At 100,000 entries a load-and-verify
 keeps 42.9 MB on the global heap; the streamed verify keeps none, in the same
 time. ⚠ Both still hold patra's result set for the length of the walk, 2,560
 bytes a row, because patra has no row cursor.
+
+### Reading entries into an arena (2.14.0)
+
+`patrastore_load_all`, `patrastore_query` and `patrastore_by_source` put every
+entry they return on the global heap. Three reads take an allocator instead, and
+the vec and the entries all go back when you reset it:
+
+```cyrius
+# The newest 50 entries, oldest of them first.
+var from = patrastore_len(ps) - 50;
+var page = patrastore_load_page_a(request_arena, ps, from, 50);
+if (libro_is_error(page) == 1) {
+    # The store could not be read, or the arena is too small.
+    return 1;
+}
+# ... write the page out, then:
+reset_via(request_arena);
+```
+
+- `patrastore_load_page_a(a, s, offset, limit)`: entries by position, from 0 in
+  append order. A negative offset is 0, so the code above also works on a store
+  with fewer than 50.
+- `patrastore_query_a(a, s, filter)`: the entries that match; a filter of 0
+  matches all of them.
+- `patrastore_by_source_a(a, s, source)`: through the source index, if you made
+  one.
+
+An entry takes about 410 bytes of arena with short strings, more with longer ones. ⚠ Do
+not `entry_free` these entries; reset the arena. `entry_clone_a(a, e)` copies one
+entry the same way, to keep one that `patrastore_each` showed you.
+
+⚠ **A page near the end costs as much as the whole table.** libro's table has no
+ordered column to find a position by, so the read asks for the first
+`offset + limit` rows and copies out the last of them. In a store of 20,000 entries the oldest 50 take 0.24 ms and the
+newest 50 take 60 ms, with 2,560 bytes of patra's memory for each row it passed,
+freed before the call returns. Keep a cache if you show the newest page often.
 
 ## Hardening — Landlock sandbox for PatraStore
 

@@ -3,10 +3,10 @@
 ## Running the Full Suite
 
 ```bash
-# Build and run all tests (1096 assertions expected, 0 failures)
+# Build and run all tests (1213 assertions expected, 0 failures)
 CYRIUS_DCE=1 cyrius build src/main.cyr build/libro && ./build/libro
 
-# Fuzz harness (14 targets, no-crash asserts, ~10 s)
+# Fuzz harness (15 targets, no-crash asserts, ~10 s)
 CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
     timeout 30 ./build/fuzz_libro
 
@@ -17,13 +17,13 @@ CYRIUS_DCE=1 cyrius build fuzz/fuzz_libro.fcyr build/fuzz_libro && \
 # A benign `duplicate fn '_sigil_random_fill'` warning is expected here.
 cyrius deps --features tpm
 CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_tpm && \
-    ./build/libro_tpm   # 1108 assertions: 1096 default + 12 TPM-gated
+    ./build/libro_tpm   # 1225 assertions: 1213 default + 12 TPM-gated
 
 # Optional: opt-in TSA signature build (sigil's CMS, X.509 and RSA modules).
 cyrius deps --features tsa
 CYRIUS_DCE=1 cyrius build --features tsa -D LIBRO_TSA src/main.cyr build/libro_tsa && \
-    ./build/libro_tsa   # 1146 assertions: 1096 default + 50 TSA-gated
-# Both at once: --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM, 1158 assertions.
+    ./build/libro_tsa   # 1263 assertions: 1213 default + 50 TSA-gated
+# Both at once: --features tsa,tpm -D LIBRO_TSA -D LIBRO_TPM, 1275 assertions.
 
 # Restore the thin, tpm-free default afterwards — a bare `cyrius deps` does
 # NOT undo the above (it leaves their files in lib/ and extra lock entries).
@@ -54,7 +54,8 @@ The group list, in declaration order:
 
 - SHA-256 + hasher
 - Entry + severity + UUID
-- Canonical JSON hashing (nested + scalar-aware)
+- Canonical JSON hashing (nested + scalar-aware), including digests computed by
+  another implementation (2.14.0)
 - Chain append / verify / tamper detection
 - Chain rotation + auto-rotation
 - Chain batch append
@@ -94,14 +95,14 @@ The group list, in declaration order:
 - Gap coverage (retention / query / CSV / compliance presets / merkle
   16-leaf / stream recv-drain / filestore multi-append)
 
-**Total: 1096 assertions default / 1108 with `-D LIBRO_TPM` / 1146 with
-`-D LIBRO_TSA` / 1158 with both** across
+**Total: 1213 assertions default / 1225 with `-D LIBRO_TPM` / 1263 with
+`-D LIBRO_TSA` / 1275 with both** across
 these groups. Count moves with every sprint; the source of truth is
 the output of `./build/libro`, not this document.
 
 ## Benchmarks
 
-Three bench binaries ship 38 benchmarks total. The original core/io
+Three bench binaries ship 41 benchmarks total. The original core/io
 split landed in 1.2.0 because cc5 5.4.2's 16384 fixup-table cap
 couldn't hold a single combined binary after the 2.0 canonical-JSON
 walker landed. cyrius 6.2.0 made that table grow on demand; the split
@@ -110,14 +111,17 @@ proof-path benches. The 2.2 / 2.3 / 2.4 cycle added rows for PQ /
 hybrid signing + PatraStore perf knobs; 2.7.2 added `proof_to_json_25`
 once cyrius 6.1.23 cleared the long-standing bench-context hijack.
 2.11.4 added the streaming-append pair and the PatraStore verify pair;
-2.12.0 added `ts_verify_hash`.
+2.12.0 added `ts_verify_hash`; 2.14.0 the two canonical-JSON rows and the
+PatraStore page read.
 
-### libro_core (21 benchmarks)
+### libro_core (23 benchmarks)
 
 | Benchmark | Iterations | Target |
 |-----------|------------|--------|
 | `sha256_64b` | 10000 | raw SHA-256 on 64 bytes |
 | `entry_hash` | 1000 | `entry_compute_hash` full path |
+| `canonical_json_small` | 10000 | canonical JSON of a three-key audit detail (2.14.0) |
+| `canonical_json_500_keys` | 200 | canonical JSON of a 500-key object, past the 16 that fit on the stack (2.14.0) |
 | `chain_append_100` | 10 | 100 appends |
 | `chain_append_streaming_100` | 10 | 100 appends to a streaming chain, entries on the global heap |
 | `chain_append_a_100` | 10 | the same with `chain_append_a`, the arena reset after each append (2.11.4) |
@@ -137,6 +141,13 @@ once cyrius 6.1.23 cleared the long-standing bench-context hijack.
 | `proof_unsigned_100` | 10 | unsigned integrity-proof build |
 | `hex_encode_32b` | 10000 | 32-byte hex encode |
 | `ts_verify_hash` | 10000 | `ts_attestation_verify_hash` over an OpenSSL token with its certificate (2.12.0) |
+
+**A row can move 10% because its code moved (2.14.0).** cyrius places functions at
+any byte, so a change in one module shifts all the others. `ts_verify_hash` read 8%
+slower in 2.14.0, which changes nothing it runs. Shifted to twelve positions, the new
+build took 5.26 to 5.36 µs at every one and 2.13.0 took 5.40 to 5.51 µs. To check a
+row like that, shift the code with a small function the bench does call. One it does
+not call is removed, and nothing moves.
 
 **The ML-DSA and hybrid rows sign one fixed (key, message) pair (2.11.2).**
 sigil's ML-DSA-65 signs deterministically, and its rejection loop runs a
@@ -177,7 +188,7 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 `file_store` include closure) and runs clean (`proof_to_json_25:
 ~218 µs avg`).
 
-### libro_io (14 benchmarks)
+### libro_io (15 benchmarks)
 
 | Benchmark | Iterations | Target |
 |-----------|------------|--------|
@@ -191,8 +202,9 @@ The bench now ships (with `proof_json.cyr` + its `store`/`export`/
 | `filestore_load_10` | 100 | FileStore load+parse of 10 entries |
 | `patra_append_50_full` | 5 | PatraStore append with SYNC_FULL (per-call fdatasync) |
 | `patra_append_50_batch` | 5 | PatraStore append with SYNC_BATCH (group commit; real-disk ~64× faster than FULL per patra 1.8.0) |
-| `patra_load_all_50` | 50 | PatraStore load_all via prepared SELECT |
+| `patra_load_all_50` | 50 | PatraStore load_all: copy every row onto the global heap |
 | `patra_by_source_50` | 50 | PatraStore by_source via opt-in STR src_idx |
+| `patra_load_page_10_of_50` | 50 | the newest 10 of 50 entries into an arena (2.14.0) |
 | `patra_load_verify_50` | 50 | `patrastore_load_and_verify`: copy every row, then verify |
 | `patra_verify_streamed_50` | 50 | `patrastore_verify_streamed`: one scratch entry at a time (2.11.4) |
 
@@ -207,7 +219,7 @@ across PRs/releases without any local-machine dependency.
 
 ## Fuzz Harness
 
-Single binary (`fuzz/fuzz_libro.fcyr`), 14 targets. All targets assert
+Single binary (`fuzz/fuzz_libro.fcyr`), 15 targets. All targets assert
 no-crash on random input; a target that returns normally is a pass.
 
 | Target | Input shape | Target surface |
@@ -223,8 +235,9 @@ no-crash on random input; a target that returns normally is a pass.
 | `fuzz_chain_import` | random JSONL bytes via tempfile | `chain_import` parser |
 | `fuzz_filestore_verify_streamed` | random JSONL bytes via tempfile | 64KB-streaming verify |
 | `fuzz_canonical_json_hash` | random `details` payloads | 2.0 nested byte-walker in `entry_compute_hash` |
+| `fuzz_canonical_json_valid` | generated JSON: nested, duplicate keys, escapes, numbers | the same hasher past its raw fallback (2.14.0); one digest from the stack and the freelist, and no block kept |
 | `fuzz_proof_from_json` | random bytes | 2.0.6 proof-JSON byte-walker in `proof_from_json` |
-| `fuzz_patrastore_streamed` | stores of 1–8 rows of random bound cells | `patrastore_verify_streamed` + `patrastore_each` (2.11.4); junk must never verify |
+| `fuzz_patrastore_streamed` | stores of 1–8 rows of random bound cells | `patrastore_verify_streamed` + `patrastore_each` (2.11.4) + `patrastore_load_page_a` (2.14.0); junk must never verify |
 | `fuzz_ts_response` | an OpenSSL response with 1–8 bytes changed, sometimes cut short | `ts_response_from_der` + `ts_token_info_parse` + `ts_attestation_new` (2.12.0); must never attest another hash |
 
 Three fuzz targets were added in 2.0.3, one more in 2.0.6. `fuzz_filestore_verify_streamed`
@@ -317,8 +330,8 @@ They exist to prevent regression of classes already caught in audits:
 | Manifest completeness | 2.0.1 (refined 2.5.0) | `[lib] modules` drifting from `src/main.cyr` includes; 2.5.0 skip `#ifdef`-gated includes for opt-in modules |
 | Specific-struct raw-offset guard | 2.0.1 + 2.0.2 | `load64(c+N)`, `load64(ip+N)`, etc. outside defining file |
 | Per-file allowlist | 2.0.4 (extended 2.5.0) | new raw-offset param names appearing in unregistered files; 2.5.0 registers `ta` for `src/tpm_anchor.cyr` |
-| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (1096 → 1108 assertions) |
-| TSA-opt-in build check | 2.13.0 | `-D LIBRO_TSA` build + tests pass, alone (1146) and with TPM (1158) |
+| TPM-opt-in build check | 2.5.0 | `-D LIBRO_TPM` build + tests pass (1213 → 1225 assertions) |
+| TSA-opt-in build check | 2.13.0 | `-D LIBRO_TSA` build + tests pass, alone (1263) and with TPM (1275) |
 | No raw syscalls | 2.10.3 | any `syscall(` outside a comment in `src/`, `benches/`, `fuzz/`, `tests/` — call the stdlib wrapper (`sys_*`, `xlseek`, `random_bytes`, `eprint`, `clock_epoch_secs`) |
 | Dist freshness | 1.1.1 (sidecar 2.10.7) | `dist/libro.cyr` or its `dist/libro.deps` sidecar missing or stale vs `src/`; `cyrius distlib` must also exit 0 |
 | Uninitialized-patra repro | 2.10.8 | `tests/patra_uninit.cyr` — a process that never calls `patra_init()`; `patrastore_open` must return 0, not SIGSEGV (the suite's own `main` runs `patra_init` first, so it cannot cover this) |

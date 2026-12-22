@@ -6,7 +6,7 @@ type: state
 
 # Documentation Health — libro
 
-> **Last refresh**: 2026-12-21 (libro 2.13.0, at cyrius 6.7.24 / sigil 3.14.9 / patra 1.17.3). The full re-check was 2.11.2's documentation pass (CHANGELOG `[2.11.2]` *Docs*); 2.11.3 through 2.13.0 updated the docs that state test counts, sizes, pins or the APIs they touched.
+> **Last refresh**: 2026-12-21 (libro 2.14.0, at cyrius 6.7.24 / sigil 3.14.9 / patra 1.17.3). The full re-check was 2.11.2's documentation pass (CHANGELOG `[2.11.2]` *Docs*); 2.11.3 through 2.14.0 updated the docs that state test counts, sizes, pins or the APIs they touched.
 > **Scope**: This repo only (`libro`) — root-level files (README, CHANGELOG, CLAUDE.md, etc.) plus the entire `docs/` tree. Cross-repo dep pin drift lives in [`development/dependency-watch.md`](development/dependency-watch.md), not here.
 
 This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change. Libro is a cryptographic audit-chain library that ten Cyrius repos pin (agnostic, argonaut, bote, cyrius-yeomans-descent, daimon, kybernet, nein, phylax, stiva, t-ron; checked 2026-10-28) — stale API / trust-model / verification docs propagate downstream, so doc currency carries weight. Most of the ~28 files are load-bearing.
@@ -34,14 +34,14 @@ Pattern lifted from the agnosys ledger ([`agnosys/docs/doc-health.md`](https://g
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `README.md` | 2026-12-21 | ✅ Fresh | Test counts 1096 / 1108 / 1146, 38 benches, 14 fuzz targets, patra 1.17.3; ADR list marks 0003 and 0004 superseded. |
-| `CHANGELOG.md` | 2026-12-21 | ✅ Fresh | Source of truth for shipped work, through **2.13.0**. |
-| `CLAUDE.md` | 2026-12-21 | ✅ Fresh | Version 2.13.0 at cyrius 6.7.24; tests 1096 / 1108 / 1146; the 2.11.4 binary and why it dropped; the two sigil tags and why they differ; the freelist-measurement rule; consumer list as checked 2026-10-28. |
-| `CONTRIBUTING.md` | 2026-12-21 | ✅ Fresh | Toolchain pin 6.7.24, expected 1096 passed, 14 fuzz targets. |
-| `SECURITY.md` | 2026-12-21 | ✅ Fresh, one gap | Attack-surface table covers ML-DSA-65 / hybrid, the 2.8.11 / 2.8.12 canonical-form and Merkle classes, `lib/ct.cyr`, UUIDs as unique-not-secret (2.11.4) and the keygen refusal on a failed draw and the unverified RFC 3161 token; the 2.11.3 malformed-record refusal; fuzz 14 targets; all four audits listed. The *Supported Versions* table still reads 2.0.x — see *Known gaps*. |
+| `README.md` | 2026-12-21 | ✅ Fresh | Test counts 1213 / 1225 / 1263, 41 benches, 15 fuzz targets, patra 1.17.3; ADR list marks 0003 and 0004 superseded. |
+| `CHANGELOG.md` | 2026-12-21 | ✅ Fresh | Source of truth for shipped work, through **2.14.0**. |
+| `CLAUDE.md` | 2026-12-21 | ✅ Fresh | Version 2.14.0 at cyrius 6.7.24; tests 1213 / 1225 / 1263; the 2.11.4 binary and why it dropped; the two sigil tags and why they differ; the freelist-measurement rule; consumer list as checked 2026-10-28. |
+| `CONTRIBUTING.md` | 2026-12-21 | ✅ Fresh | Toolchain pin 6.7.24, expected 1213 passed, 15 fuzz targets. |
+| `SECURITY.md` | 2026-12-21 | ✅ Fresh, one gap | Attack-surface table covers ML-DSA-65 / hybrid, the 2.8.11 / 2.8.12 canonical-form and Merkle classes, `lib/ct.cyr`, UUIDs as unique-not-secret (2.11.4) and the keygen refusal on a failed draw and the unverified RFC 3161 token; the 2.11.3 malformed-record refusal; fuzz 15 targets; all four audits listed. The *Supported Versions* table still reads 2.0.x — see *Known gaps*. |
 | `CODE_OF_CONDUCT.md` | 2026-03-21 | 🔵 No version-tied claims | Standard. |
 | `DEPS-PATTERN.md` | 2026-10-14 | 🔵 No version-tied claims | The `dist/libro.cyr` distribution contract. Patra is the reference. |
-| `VERSION` | 2026-12-21 | ✅ Fresh | `2.13.0` — single source of truth, read into `cyrius.cyml` via `${file:VERSION}`. |
+| `VERSION` | 2026-12-21 | ✅ Fresh | `2.14.0` — single source of truth, read into `cyrius.cyml` via `${file:VERSION}`. |
 | `LICENSE` | 2026-12-21 | 🔵 No version-tied claims | GPL-3.0-only; the text says "version 3 of the License only" since 2.11.4. |
 
 ---
@@ -50,9 +50,9 @@ Pattern lifted from the agnosys ledger ([`agnosys/docs/doc-health.md`](https://g
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `roadmap.md` | 2026-12-21 | ✅ Fresh | Forward-facing only. 2.12.0 and 2.13.0 done and removed; later themes moved up one minor. 2.11.4: the held-back TPM pin added under 2.11.x; the ranged-read item corrected (patra has no `OFFSET`); the bayan Unicode-table item closed (cyrius 6.7.21 DC-7) and replaced by the patra-cursor item; the TSA-signature item records that sigil 3.14.3 shipped `cms_verify`. |
+| `roadmap.md` | 2026-12-21 | ✅ Fresh | Forward-facing only. 2.12.0 through 2.14.0 done and removed; the patra-cursor item became an ordered column in libro's own table, under 2.16.0. 2.11.4: the held-back TPM pin added under 2.11.x; the ranged-read item corrected (patra has no `OFFSET`); the bayan Unicode-table item closed (cyrius 6.7.21 DC-7) and replaced by the patra-cursor item; the TSA-signature item records that sigil 3.14.3 shipped `cms_verify`. |
 | `threat-model.md` | 2026-12-21 | ✅ Fresh, one gap | TPM boundary is sigil-tpm; supply chain at 6.7.24 / 3.14.9 / 1.17.3; T6 records the keygen refusal on a failed draw and the id draw that never waits (2.11.4); new T15 (canonical form), T16 (Merkle and proof binding), T17 (RFC 3161 token, rewritten at 2.12.0 and 2.13.0: bound, and authenticated with `-D LIBRO_TSA`); T1 residual records the JSONL readers' malformed-last-record gap and its 2.11.3 fix (verifiers and import refuse; loaders still skip). The residual table and T6 disagree on pre-zeroize reads — see *Known gaps*. |
-| `dependency-watch.md` | 2026-12-21 | ✅ Fresh, one gap | Counts 1096 / 1108 / 1146 and capacity at 2.13.0; the held-back TPM pin section, the bayan Unicode-table section kept as resolved history; `sv_verify_batch` "inherits" claim corrected; agnosys retirement dated 2.7.5. Its *Crypto primitives history* stops at 2.8.3 — see *Known gaps*. |
+| `dependency-watch.md` | 2026-12-21 | ✅ Fresh, one gap | Counts 1213 / 1225 / 1263 and capacity at 2.14.0; the held-back TPM pin section, the bayan Unicode-table section kept as resolved history; `sv_verify_batch` "inherits" claim corrected; agnosys retirement dated 2.7.5. Its *Crypto primitives history* stops at 2.8.3 — see *Known gaps*. |
 | `issues/2026-11-01-uuid-v4-waits-for-the-crng-in-pid-1.md` | 2026-12-21 | ✅ Resolved (2.11.4) | Filed by kybernet; the decision (an id only has to be unique) and what changed are in its *Resolution* section. |
 | `issues/2026-11-05-agnostic-append-entry-in-a-caller-allocator.md` | 2026-12-21 | ✅ Resolved (2.11.4) | Filed by agnostic; `chain_append_a`, `chain_rewind`, the allocation-free `patrastore_append`. |
 | `issues/2026-11-05-agnostic-streaming-verify-at-open.md` | 2026-12-21 | ✅ Resolved (2.11.4), one part upstream | Filed by agnostic; `patrastore_each` / `patrastore_verify_streamed`. patra's result set is still held for the walk (roadmap 2.x.x). |
@@ -100,10 +100,10 @@ Date-stamped point-in-time reports; existing reports are not edited (the date is
 
 | File | Last touched | Status | Notes |
 |---|---|---|---|
-| `quickstart.md` | 2026-12-21 | ✅ Fresh | Pin 6.7.24, expected 1096 passed; `filestore_verify_streamed` comment names the malformed-record error; in-repo include list mirrors `src/main.cyr` (thin sigil auto-included, `thread_local` before it, no `lib/sigil.cyr`); every snippet compiled and run at 2.11.2. |
-| `testing.md` | 2026-12-21 | ✅ Fresh | Counts 1096 / 1108 / 1146; 38 benches (2.11.4 added four) and 14 fuzz targets; the pinned ML-DSA bench input documented beside the bench table. |
-| `integration.md` | 2026-12-21 | ✅ Fresh, one gap | `filestore_load_and_verify` example names the malformed-record error (2.11.3); the request-arena section (`chain_append_a`, `chain_rewind`, the streamed PatraStore read) added at 2.11.4 and the RFC 3161 section at 2.12.0 and 2.13.0; the signing table re-measured at 2.11.4; ML-DSA per-(key, message) cost explained; hybrid shipped 2.3.0; the "prepared SELECT / COUNT" section rewritten to what `patra_store.cyr` does since 2.8.9. The Landlock example does not compile — see *Known gaps*. |
-| `tpm-anchors.md` | 2026-12-21 | ✅ Fresh | Counts 1096 / 1108 / 1146; the TPM code is held at sigil 3.13.15 (noted); full re-sync to restore the default lib; tpm2-tools by absolute path; PCR index bounds; fixed sealed-file names; its *Roadmap* section replaced by a pointer to roadmap 2.16.0. |
+| `quickstart.md` | 2026-12-21 | ✅ Fresh | Pin 6.7.24, expected 1213 passed; `filestore_verify_streamed` comment names the malformed-record error; in-repo include list mirrors `src/main.cyr` (thin sigil auto-included, `thread_local` before it, no `lib/sigil.cyr`); every snippet compiled and run at 2.11.2. |
+| `testing.md` | 2026-12-21 | ✅ Fresh | Counts 1213 / 1225 / 1263; 41 benches and 15 fuzz targets; how to tell a slower row from a moved one (2.14.0); the pinned ML-DSA bench input documented beside the bench table. |
+| `integration.md` | 2026-12-21 | ✅ Fresh, one gap | `filestore_load_and_verify` example names the malformed-record error (2.11.3); the request-arena section (`chain_append_a`, `chain_rewind`, the streamed PatraStore read) added at 2.11.4 and the RFC 3161 section at 2.12.0 and 2.13.0; reads into an arena at 2.14.0; the signing table re-measured at 2.11.4; ML-DSA per-(key, message) cost explained; hybrid shipped 2.3.0; the "prepared SELECT / COUNT" section rewritten to what `patra_store.cyr` does since 2.8.9. The Landlock example does not compile — see *Known gaps*. |
+| `tpm-anchors.md` | 2026-12-21 | ✅ Fresh | Counts 1213 / 1225 / 1263; the TPM code is held at sigil 3.13.15 (noted); full re-sync to restore the default lib; tpm2-tools by absolute path; PCR index bounds; fixed sealed-file names; its *Roadmap* section replaced by a pointer to roadmap 2.16.0. |
 
 ---
 
@@ -156,4 +156,4 @@ When the bucket counts at the top drift, refresh the at-a-glance table. Record w
 
 ---
 
-*Last refresh: 2026-12-21 (libro 2.13.0). Refresh in place when docs are touched.*
+*Last refresh: 2026-12-21 (libro 2.14.0). Refresh in place when docs are touched.*

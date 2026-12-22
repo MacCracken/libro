@@ -147,6 +147,15 @@ fn bench_patrastore_load_all_50(ignored) {
 
 # 2.11.4: verifying the store two ways: load every row and verify the vec, or
 # walk the rows one scratch entry at a time.
+# 2.14.0: the newest ten of fifty, into an arena.
+var _b_ps_arena = 0;
+
+fn bench_patrastore_load_page(ignored) {
+    patrastore_load_page_a(_b_ps_arena, _b_ps_query, 40, 10);
+    reset_via(_b_ps_arena);
+    return 0;
+}
+
 fn bench_patrastore_load_verify_50(ignored) {
     patrastore_load_and_verify(_b_ps_query);
     return 0;
@@ -279,6 +288,11 @@ fn main() {
     var b12 = bench_new("patra_by_source_50");
     bench_run(b12, &bench_patrastore_by_source_50, 50);
     vec_push(benches, b12);
+
+    _b_ps_arena = arena_allocator(65536);
+    var b12p = bench_new("patra_load_page_10_of_50");
+    bench_run(b12p, &bench_patrastore_load_page, 50);
+    vec_push(benches, b12p);
 
     var b13 = bench_new("patra_load_verify_50");
     bench_run(b13, &bench_patrastore_load_verify_50, 50);

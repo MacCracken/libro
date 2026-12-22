@@ -266,9 +266,8 @@ fn chain_append_nokeep(c, severity, source, action, details) {
 # Allocator `a`: the struct, its timestamp, its hash, its algorithm name and a
 # copy of its prev hash. The chain copies the new head into storage it owns
 # (`_chain_keep_head`). So once the caller has persisted the entry it can reset
-# `a`, and the chain keeps nothing of it. Nothing comes from the global heap
-# except, for a `details` JSON object with number values or more than
-# CJH_INLINE_KEYS keys, the canonical hasher's working memory (roadmap, 2.14.0).
+# `a`, and the chain keeps nothing of it. Nothing comes from the global heap,
+# whatever `details` holds (2.14.0: the canonical hasher keeps nothing either).
 #
 # On a RETAINING chain the chain keeps the entry, so it is built on the global
 # heap exactly as `chain_append` builds it and `a` is not used: an entry in memory

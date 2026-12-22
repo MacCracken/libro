@@ -87,7 +87,7 @@ CYRIUS_DCE=1 cyrius build --features tpm -D LIBRO_TPM src/main.cyr build/libro_t
 rm -rf lib && cyrius lib sync --full && cyrius deps
 ```
 
-Expect `1108 passed, 0 failed` from `./build/libro_tpm` (1096 from the
+Expect `1225 passed, 0 failed` from `./build/libro_tpm` (1213 from the
 default build).
 
 ⚠ **The TPM code is sigil 3.13.15, behind the 3.14.9 the rest of libro uses.**
@@ -215,8 +215,8 @@ policy and discarding the old sealed files.
 
 libro's CI runs both builds:
 
-- **Default build**: 1096 assertions pass, no TPM surface resolved or linked.
-- **`-D LIBRO_TPM` build**: 1108 assertions pass, exercises the API
+- **Default build**: 1213 assertions pass, no TPM surface resolved or linked.
+- **`-D LIBRO_TPM` build**: 1225 assertions pass, exercises the API
   surface on hosts without tpm2-tools. The hardware-roundtrip test
   is best-effort: it logs a skip if the host can't actually seal,
   otherwise it pins the full success path.

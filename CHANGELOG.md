@@ -5,6 +5,80 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.0] - 2026-12-21
+
+**Hashing an entry no longer keeps any memory, and a request handler can read the patra store
+into its own arena.** No digest changes: every chain, proof and anchor written by 2.8.12 or later
+still verifies.
+
+### Changed: the canonical-JSON hasher keeps nothing (`src/entry.cyr`)
+
+- **Hashing `details` leaves 0 bytes on the global heap and 0 freelist blocks**, whatever the
+  document. It left 16 times the size of a large object, on every append and every verify, on a
+  heap that never frees. Keys and strings are now read where they lie, numbers are normalized on
+  the stack, and an object's key table is on the stack up to 16 keys and in freelist blocks past
+  that, freed before the call returns.
+- **One path instead of two.** Objects of 16 keys or fewer had their own sort and storage, and
+  the two had to agree for ever on a tamper-evidence preimage.
+- **Faster:** 1.77 → 1.24 µs for a three-key detail (-30%), 410 → 239 µs for 500 keys (-42%).
+  ⚠ Slower in one shape: 500 keys that share a prefix of 340 `\u` escapes, 1 MB in all, take 42 ms
+  where they took 12, because an escape is decoded at each comparison. 200,000 identical keys,
+  the slowest input tried, went from 165 to 79 ms.
+- `chain_append_a` now takes nothing from the global heap in any case. 2.11.4 had to except
+  numbers and large objects.
+
+### Added: reads into the caller's allocator (`src/patra_store.cyr`)
+
+- **`patrastore_load_page_a(a, s, offset, limit)`**, **`patrastore_query_a(a, s, filter)`** and
+  **`patrastore_by_source_a(a, s, source)`** put the vec and the entries in Allocator `a`. They
+  return an error object, not a short result, when the store cannot be read or `a` runs out.
+- **`entry_clone_a(a, e)`** (`src/entry.cyr`) copies an entry and all its strings into one block.
+- ⚠ **A page costs as much as every row before it**, because `audit_entries` has no ordered
+  column to find a position by. In 20,000 entries the oldest 50 take 0.24 ms and the newest 50
+  take 60 ms, as long as a full load, and patra holds 2,560 bytes a row until the call returns.
+  This lets agnostic page past its newest 1024 entries without keeping memory, but not cheaply.
+
+### Fixed
+
+- **`patrastore_query` copied the whole store to return a few entries.** It now copies only the
+  matches: 200 of 20,000 entries leave 82 KB on the global heap, where they left 8.4 MB.
+- The quickstart said `patrastore_query` uses SQL `WHERE`. It reads every row and filters in
+  libro, and always has.
+
+### Tests
+
+**1096 → 1213 default (+117); 1225 with `-D LIBRO_TPM`, 1263 with `-D LIBRO_TSA`, 1275 with both.**
+
+- **The digest is now pinned by another implementation.** A Python program written from ADR 0007
+  computed the suite's golden digests. It also hashed 85,034 generated documents, and 2.13.0 and
+  2.14.0 both agree with it on every one.
+- The old test allowed the hasher 40 times its input. The new one allows nothing, and counts
+  freelist blocks as well as the heap.
+- **New fuzz target, `fuzz_canonical_json_valid`** (15 targets, was 14). Random bytes are almost
+  never JSON, so the existing target mostly reached the raw fallback. This one generates JSON and
+  requires one digest from the stack and the freelist, and no block kept.
+- **Mutation-checked:** all 36 mutations fail the suite. Seven survived the first run. Two of
+  those showed code that did nothing, now removed; five showed missing tests, now added.
+- Three new benches (41, was 38): `canonical_json_small`, `canonical_json_500_keys`,
+  `patra_load_page_10_of_50`.
+
+### Changed: housekeeping
+
+- `_str_cmp` is gone. Only its own test still called it.
+- The roadmap's Allocation theme is done and removed.
+- **The bounded store walk is not blocked on patra**, as the roadmap said. patra 1.17.3 already
+  does it over an indexed `INT` column, which libro's table lacks. The item moves to 2.16.0.
+
+### Verified
+
+- **Tests:** default 1213 / 0, `tpm` 1225 / 0, `tsa` 1263 / 0, both 1275 / 0.
+- **Benches:** pinned to one core against 2.13.0, no other row changed beyond noise.
+  `ts_verify_hash` first read 8% slower. That was where its code landed, not what it does: moved
+  to twelve positions, the new build is as fast or faster at each.
+- **Binary:** 597,872 B (+13,608; it holds the suite). `fn_table` 3797 / 131072.
+- **CI:** every step of `ci.yml` but the toolchain install and the artifact upload, in order, in a
+  fresh clone: 20 of 20 pass.
+
 ## [2.13.0] - 2026-12-21
 
 **libro can now tell whether a trusted TSA signed a timestamp token.** 2.12.0 made an

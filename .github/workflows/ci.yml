@@ -109,11 +109,11 @@ jobs:
           # 2.10.0 — `box` is the caller-provided 16-byte Str box the
           # allocation-free `*_into` entry points fill; all writes funnel
           # through `_str_box_into`, so this is one site, not five.
-          # `inl` / `kbuf` / `ixbuf` are the fixed stack arrays the canonical
-          # JSON object emitter uses instead of four vec_new per object; they
-          # are raw i64 arrays with no struct to derive an accessor from.
-          # Justified in src/entry.cyr at each declaration.
-          ALLOW[src/entry.cyr]="e box inl kbuf ixbuf"
+          # `ktab` / `ord` / `tmp` are the canonical JSON object emitter's key
+          # table, order and merge buffer (2.14.0); they are raw i64 arrays with
+          # no struct to derive an accessor from. Justified in src/entry.cyr at
+          # _cjh_emit_object.
+          ALLOW[src/entry.cyr]="e box ktab ord tmp"
           ALLOW[src/error.cyr]="e p"
           ALLOW[src/export.cyr]="sb"
           ALLOW[src/file_store.cyr]="e s"

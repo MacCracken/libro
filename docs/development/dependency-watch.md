@@ -130,8 +130,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   the canonical installer (`scripts/install.sh` via curl, or
   `cyriusly install <ver>` which calls it) is enough to change the
   toolchain.
-- Every toolchain bump needs a full test + fuzz + bench pass (1096
-  default / 1108 with `-D LIBRO_TPM` / 1146 with `-D LIBRO_TSA`, 14 fuzz targets, 38 benches
+- Every toolchain bump needs a full test + fuzz + bench pass (1213
+  default / 1225 with `-D LIBRO_TPM` / 1263 with `-D LIBRO_TSA`, 15 fuzz targets, 41 benches
   across three binaries) because codegen changes can surface subtle
   behavioral deltas. 2.1.0 jumped 5.4.7 → 5.10.34 in one step —
   pulled `secret var`, `getrandom`, `lib/ct.cyr`, `lib/keccak.cyr`,
@@ -153,8 +153,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
 - **Check capacity headroom, don't assume it.** `CYRIUS_STATS=1
   CYRIUS_DCE=1 cyrius build src/main.cyr <out>` reports `fn_table`,
   `identifiers`, `var_table` and `code_size` against their ceilings. At
-  2.13.0 libro is at `fn_table 3779 / 131072`, `identifiers 97289 /
-  8388608` and `var_table 1540 / 1048576`. This
+  2.14.0 libro is at `fn_table 3797 / 131072`, `identifiers 97637 /
+  8388608` and `var_table 1541 / 1048576`. This
   matters because 6.4.75 fixed a P0 where `fn_table` growth past 8192
   silently corrupted six fn-indexed side tables and the DCE `live[]`
   bitmap cleared only 1/4 its size — libro was never in range, but a

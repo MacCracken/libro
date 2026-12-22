@@ -30,7 +30,7 @@ Condensed from the threat model. Full rationale lives there.
 | DER encoding (RFC 3161) | Malformed input; a response for another hash; a replayed response; a forged token | Bounds-checked TLV parsing with tag checks (2.8.11) and DER-only lengths (2.12.0). The token's `messageImprint` must be the attested hash under the stated algorithm, and `ts_attestation_for_request` requires the request's nonce back (2.12.0). ⚠ None of that detects a forged token: only the opt-in `ts_attestation_verify_tsa` (`-D LIBRO_TSA`, 2.13.0) checks the TSA's signature, its certificate's purpose and the path to a pinned root. It does not check revocation. Requests built through 2.11.4 sent at most one byte of their nonce |
 | FileStore | Concurrent write corruption | Advisory `flock` on append/load |
 | FileStore streaming verify | DoS via malformed input; a broken last record hiding an edit | Bounded 64KB buffer; unterminated-tail hang fixed in 2.0.3 (Finding 4); a record that does not parse is a `LIBRO_ERR_JSON` error, not a skipped line, in `filestore_verify_streamed`, `filestore_load_and_verify` and `chain_import` (2.11.3) |
-| `chain_import` / PatraStore | Parser crash on malformed input | Fuzz-covered (14 targets, including the PatraStore streamed read over random cells, 2.11.4); parse-failure returns gracefully |
+| `chain_import` / PatraStore | Parser crash on malformed input | Fuzz-covered (15 targets, including the PatraStore streamed read over random cells, 2.11.4); parse-failure returns gracefully |
 | Streaming pub/sub | Subscriber backlog | In-process vec queue; consumers drain via `stream_recv` |
 | Kernel audit | Privilege escalation | Read-only access to `/proc/agnos/audit`; kernel is trusted |
 
