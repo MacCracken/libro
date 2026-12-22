@@ -11,7 +11,7 @@ and what to watch when upgrading.
 |-----|-----------|---------|-------------|---------|
 | Cyrius toolchain | `cyrius.cyml` `cyrius = "…"` | **6.7.24** | `~/.cyrius/bin/cyriusly install …` (canonical `scripts/install.sh`) | Compiler + bundled stdlib |
 | sigil            | `cyrius.cyml` `[deps.sigil] tag = "…"`     | **3.14.9** | `cyrius deps` → `lib/sigil-mldsa.cyr` + `lib/sigil_{sha_ni,sha256,hex}.cyr` | SHA-256, Ed25519, ML-DSA-65, hybrid verify, hex. **Thin sub-surface, not the monolithic `dist/sigil.cyr`** (see below) |
-| sigil (tpm)      | `cyrius.cyml` `[deps.sigil_tpm] tag = "…"` | **3.14.9** | `cyrius deps --features tpm` → `lib/sigil_tpm_sigil-tpm.cyr` | TPM 2.0 primitives (`tpm_seal` / `tpm_unseal` / `tpm_detect`). **Optional** — activated only by the `tpm` feature for the `-D LIBRO_TPM` build |
+| sigil (tpm)      | `cyrius.cyml` `[deps.sigil_tpm] tag = "…"` | **3.13.15** | `cyrius deps --features tpm` → `lib/sigil_tpm_sigil-tpm.cyr` | TPM 2.0 primitives (`tpm_seal` / `tpm_unseal` / `tpm_detect`). **Optional** — activated only by the `tpm` feature for the `-D LIBRO_TPM` build |
 | patra            | `cyrius.cyml` `[deps.patra] tag = "…"`     | **1.17.3** | `cyrius deps` → `lib/patra.cyr` | SQL storage + prepared statements + group commit + STR btree indexes |
 
 Zero third-party crates. No transitive graph to audit.
@@ -55,18 +55,20 @@ sites should revert to `str_from("")`.
 / `alg` parameters as `: Str` would have caught Finding 9 at the call site. The
 argument-passing direction of this check does not exist today.
 
-### sigil 3.14.9's bundles do not combine (the `-D LIBRO_TPM` build)
+### sigil bundles from 3.14.9 on do not combine, so the TPM pin stays behind
 
-sigil 3.14.9 inlines its new `src/log.cyr` into each bundle with no include
-guard. libro's TPM build compiles `dist/sigil-mldsa.cyr` and
-`dist/sigil-tpm.cyr` together, and the second `const _SIGIL_LOG_MAX = 220;` is
-an error in cyrius (`const '_SIGIL_LOG_MAX' is declared twice`); the duplicate
-functions only warn. The default build is unaffected. Through 3.13.15 the two
-bundles shared only `random.cyr`, whose duplicate `_sigil_random_fill` warns.
-sigil's 3.14.3 notes say two of its bundles do not combine.
+From 3.14.9 on, sigil inlines `src/log.cyr` into eight of its bundles with no guard.
+libro's TPM build compiles `dist/sigil-mldsa.cyr` and `dist/sigil-tpm.cyr`
+together, and the second `const _SIGIL_LOG_MAX` is an error in cyrius. So
+`[deps.sigil]` is 3.14.9 and `[deps.sigil_tpm]` is 3.13.15, whose bundle has no
+`log.cyr`. The two share one name, `_sigil_random_fill` (the TPM copy wins, and
+differs only by not logging a failed draw). The cost: the TPM build goes without
+sigil 3.14.1's TPM repairs.
 
-**What would fix it upstream:** a guard around `log.cyr` in sigil's bundles
-(the marker pattern `sha_ni.cyr` and `mul64.cyr` use, applied to the body).
+**What would fix it upstream:** a guard around the whole body of `log.cyr`. The
+marker `sha_ni.cyr` and `mul64.cyr` use is not enough, because it guards the
+`include` line and a bundle has the body inline. Tested on the two 3.14.9
+bundles and filed with sigil 2026-12-21.
 
 *Resolved, for history: bayan's Unicode tables.* Through 2.11.3 about 307 KB of
 `lib/unicode/` tables rode into every build through sigil-mldsa's `# Requires`
@@ -167,7 +169,8 @@ The dep list grew significantly in 2.1.0 to satisfy sigil 3.0.1's bundle require
   tagged / process / fs / string), which is why libro's `[deps]
   stdlib` list grew in 2.1.0.
 - Upgrade path: bump the tag in **both** `[deps.sigil]` and
-  `[deps.sigil_tpm]` (they must stay in lockstep — same repo, same
+  `[deps.sigil_tpm]` (lockstep is the rule; the TPM tag is held
+  behind until sigil guards `log.cyr`, see above — same repo, same
   tag — and equal the sigil version the pinned cyrius folds: 6.7.24
   folds 3.14.9), run `cyrius deps` to resync the thin folds, rebuild +
   retest + rerun fuzz. The `fuzz_sig_verify` and `fuzz_sha256` targets

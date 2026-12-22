@@ -15,10 +15,9 @@ fixed here: the keygens and the timestamp nonce ignored a failed `getrandom`, an
 hash kept two freelist blocks for the life of the process. No preimage, proof or signature
 format changes, so everything 2.11.3 wrote verifies unchanged.
 
-⚠ **The `-D LIBRO_TPM` build does not compile at sigil 3.14.9.** sigil 3.14.9 inlines its
-new `log.cyr` into every bundle without a guard, so `sigil-mldsa` and `sigil-tpm` in one
-compilation unit declare `const _SIGIL_LOG_MAX` twice, which cyrius refuses. The default
-build is unaffected. See *Known issue* below.
+⚠ **The optional TPM dep stays at sigil 3.13.15.** Two sigil 3.14.9 bundles do not compile
+together, so `[deps.sigil_tpm]` keeps the tag it had in 2.11.3. The default build is
+unaffected. See *The TPM pin stays behind* below.
 
 ### Fixed: `uuid_v4` waited for the CRNG, and could end the process (issue 2026-11-01, from kybernet)
 
@@ -130,8 +129,9 @@ the trail at open kept it resident for the life of the process.
 
 ### Changed: toolchain and dependencies
 
-- **cyrius 6.7.18 → 6.7.24, sigil 3.13.15 → 3.14.9, patra 1.16.6 → 1.17.3.** Both tags
-  equal the versions 6.7.24 folds, and the vendored `lib/patra.cyr` is the fold byte for
+- **cyrius 6.7.18 → 6.7.24, sigil 3.13.15 → 3.14.9, patra 1.16.6 → 1.17.3**, and
+  `[deps.sigil_tpm]` stays at 3.13.15 (below). The sigil and patra tags equal the versions
+  6.7.24 folds, and the vendored `lib/patra.cyr` is the fold byte for
   byte. The default lock is 128 deps (117 at 6.7.18).
 - **The binary is 452 KB smaller**, all from the toolchain: 2.11.3's source on the new pins
   builds to 516,008 B against 994,328 B. cyrius 6.7.21 (DC-7) drops globals and literals
@@ -151,19 +151,31 @@ the trail at open kept it resident for the life of the process.
   `fmt_float`, strict UTF-8 in regex and Unicode reads, `mod` scoping, struct operator
   grouping, `callptr` struct passing): see *Verification* for the scan.
 
-### Known issue: the TPM opt-in build
+### The TPM pin stays behind: `[deps.sigil_tpm]` 3.13.15
 
-`cyrius deps --features tpm` resolves, and `cyrius build --features tpm -D LIBRO_TPM`
-fails with `const '_SIGIL_LOG_MAX' is declared twice` (`lib/sigil_tpm_sigil-tpm.cyr:54`).
-Its duplicate functions only warn, as `_sigil_random_fill` always has. sigil's own 3.14.3
-notes say two of its bundles do not combine. The fix is sigil's: a guard around `log.cyr`
-in its bundles. kybernet, which also combines `sigil-mldsa` and `sigil-tpm`, meets the same
-error when it moves to 3.14.9. This release's changes were verified under `-D LIBRO_TPM`
-on a copy of the tree with both sigil tags at 3.13.15: 971 passed, 0 failed.
+- **Why.** sigil 3.14.9 inlines its new `log.cyr` into eight of its bundles without a guard. The
+  TPM build compiles two of them, `sigil-mldsa` and `sigil-tpm`, and cyrius refuses the
+  second `const _SIGIL_LOG_MAX` (*declared twice*). 3.14.10 has the same bundles. The first
+  push of this release pinned both deps at 3.14.9 and failed CI's TPM step.
+- **What is pinned.** `[deps.sigil]` is 3.14.9, so signing, hashing and hex get sigil's
+  repairs in both builds. `[deps.sigil_tpm]` is 3.13.15, whose bundle has no `log.cyr`.
+- **What the mix shares.** One name, `_sigil_random_fill`, found by comparing every top-level
+  name in the two bundles. The TPM bundle's copy wins, as it did when the tags matched, and
+  differs from 3.14.9's only by not logging a failed draw. The build prints the one
+  duplicate-function warning it always has.
+- ⚠ **What the TPM build goes without:** 3.14.1's TPM repairs (TPM-1, TPM-2, TPM-3, TPM-6).
+  Among them, `tpm_seal` writes each seal into its own directory, and a PCR that could not be
+  read is an error instead of an all-zero match. That is what 2.11.3 shipped; it is not a
+  regression, and it is not fixed here.
+- **Upstream.** Filed with sigil
+  (`docs/development/issues/2026-12-21-libro-two-bundles-no-longer-compile-together.md`), with
+  a tested fix: a guard around the whole body of `log.cyr`. The two tags go back to lockstep
+  when a sigil that has it can be pinned (roadmap, 2.11.x). kybernet lists the same two
+  bundles at 3.13.15 and will meet this when it moves.
 
 ### Tests
 
-**848 → 959 default (+111); 860 → 971 with `-D LIBRO_TPM`, verified as above.** Eight new
+**848 → 959 default (+111); 860 → 971 with `-D LIBRO_TPM`.** Eight new
 test functions:
 
 - `test_uuid_v4_without_getrandom` forks a child that installs its own seccomp filter,
@@ -251,7 +263,8 @@ much). The verify paths read 4 to 5% faster without `entry_verify`'s allocation:
 
 ### Verification
 
-- **Tests:** default 959 / 0. `-D LIBRO_TPM`: see *Known issue*.
+- **Tests:** default 959 / 0 and `-D LIBRO_TPM` 971 / 0 (only the documented
+  `_sigil_random_fill` duplicate).
 - **Other harnesses:** fuzz clean (13 targets); `tests/patra_uninit.cyr` exits 0.
 - **Gates:** `ci.yml`'s step scripts, replayed locally, pass: manifest completeness, the
   three raw-offset gates, raw syscalls, format, lint, build, ELF, tests, uninit repro, fuzz,

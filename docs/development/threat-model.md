@@ -574,13 +574,14 @@ The equivalent discipline is enforced through:
   (`dist/sigil-mldsa.cyr` + `src/{sha_ni,sha256,hex}.cyr`), not the
   monolithic bundle — a narrower attack surface as well as a smaller
   binary, since the unused x509/RSA/authenticode fold is never linked.
-- **sigil TPM pin** in `cyrius.cyml` `[deps.sigil_tpm] tag = "3.14.9"`,
+- **sigil TPM pin** in `cyrius.cyml` `[deps.sigil_tpm] tag = "3.13.15"`,
   marked `optional` and gated behind the `tpm` feature. With the
   feature off it is not cloned, copied, or compiled — the default
   build carries **no TPM surface at all**, rather than a DCE-stripped
   one. Opt in via `cyrius deps --features tpm` + `-D LIBRO_TPM`.
-  ⚠ At 3.14.9 that build does not compile: both sigil bundles inline
-  an unguarded `log.cyr` (CHANGELOG `[2.11.4]`, *Known issue*).
+  ⚠ Held behind `[deps.sigil]`, because two sigil bundles from 3.14.9
+  on do not compile together. The TPM build therefore lacks sigil
+  3.14.1's TPM repairs (CHANGELOG `[2.11.4]`).
 - **patra pin** in `cyrius.cyml` `[deps.patra] tag = "1.17.3"`.
   Same as above. Pins the prepared-statement / group-commit /
   STR-btree feature set.
@@ -626,4 +627,4 @@ supply-chain pins refreshed to cyrius 6.7.18, sigil 3.13.15, patra
 
 2.11.4 (2026-12-21): T6 records the keygen refusal on a failed draw
 and the id draw that never waits; supply-chain pins refreshed to
-cyrius 6.7.24, sigil 3.14.9, patra 1.17.3.
+cyrius 6.7.24, sigil 3.14.9 (TPM 3.13.15), patra 1.17.3.

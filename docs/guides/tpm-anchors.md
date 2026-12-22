@@ -90,9 +90,10 @@ rm -rf lib && cyrius lib sync --full && cyrius deps
 Expect `971 passed, 0 failed` from `./build/libro_tpm` (959 from the
 default build).
 
-⚠ **At sigil 3.14.9 this build does not compile** (`const '_SIGIL_LOG_MAX'
-is declared twice`): both sigil bundles inline an unguarded `log.cyr`. See
-the 2.11.4 CHANGELOG, *Known issue*.
+⚠ **The TPM code is sigil 3.13.15, behind the 3.14.9 the rest of libro uses.**
+Two sigil bundles from 3.14.9 on do not compile together, so this build goes
+without sigil 3.14.1's TPM repairs. See the 2.11.4 CHANGELOG, *The TPM pin
+stays behind*.
 
 Runtime requirements for the TPM-opt-in build to actually *seal*:
 

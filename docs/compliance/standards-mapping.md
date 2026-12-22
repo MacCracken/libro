@@ -243,10 +243,10 @@ Libro's supply chain is short and auditable:
   the monolithic bundle. Carries the FIPS 204 ML-DSA-65 stack libro
   2.2+ depends on; the unused x509/RSA/authenticode fold is not linked.
 - **sigil (TPM)**: pinned in `cyrius.cyml` `[deps.sigil_tpm] tag =
-  "3.14.9"`, `optional` and gated behind the `tpm` feature. Carries
+  "3.13.15"`, `optional` and gated behind the `tpm` feature. Carries
   TPM 2.0 primitives for the opt-in `-D LIBRO_TPM` build; absent
-  entirely from default builds. At 3.14.9 that build does not compile
-  (CHANGELOG `[2.11.4]`, *Known issue*).
+  entirely from default builds. Held behind `[deps.sigil]` until
+  two sigil bundles compile together again (CHANGELOG `[2.11.4]`).
 - **patra**: pinned in `cyrius.cyml` `[deps.patra] tag = "1.17.3"`
   (`lib/patra.cyr`). Carries the prepared-statement / group-commit
   / STR-btree features libro 2.4+ uses.

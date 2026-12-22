@@ -113,11 +113,15 @@ modules = [
 
 # TPM trust API (tpm_seal / tpm_unseal / tpm_detect) for src/tpm_anchor.cyr.
 # Resolved and auto-included only under `--features tpm`. Same repo as
-# `deps.sigil`; the two tags move in lockstep, or two versions of one library
-# share a compilation unit and the last definition silently wins.
+# `deps.sigil`, and normally the same tag: two versions of one library share a
+# compilation unit and the last definition silently wins. The tag stays below
+# 3.14.9 until sigil guards src/log.cyr: from 3.14.9 on every bundle inlines it,
+# and two such bundles do not compile together (a const declared twice). The one
+# name the two pinned tags share is `_sigil_random_fill`; compare the names again
+# before moving either tag.
 [deps.sigil_tpm]
 git = "https://github.com/MacCracken/sigil.git"
-tag = "3.14.9"
+tag = "3.13.15"
 modules = ["dist/sigil-tpm.cyr"]
 optional = true
 

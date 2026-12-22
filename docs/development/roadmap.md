@@ -22,12 +22,11 @@ since 2.8.0, the guides and `dependency-watch.md`, and each was re-checked again
 
 Patch releases as upstream lands.
 
-- [ ] **The `-D LIBRO_TPM` build at sigil 3.14.9.** sigil 3.14.9 inlines its new `log.cyr`
-  into every bundle without a guard, so `sigil-mldsa` and `sigil-tpm` declare
-  `const _SIGIL_LOG_MAX` twice in one compilation unit and cyrius refuses it (2.11.4
-  CHANGELOG, *Known issue*). **Unblocker: sigil**, a guard around `log.cyr` in its bundles.
-  kybernet combines the same two bundles.
-
+- [ ] **`[deps.sigil_tpm]` back in lockstep with `[deps.sigil]`.** It is held at 3.13.15
+  because two sigil bundles from 3.14.9 on do not compile together (2.11.4 CHANGELOG, *The
+  TPM pin stays behind*), so the TPM build runs without sigil 3.14.1's TPM repairs.
+  **Unblocker: sigil**, a guard around the body of `log.cyr` (filed 2026-12-21), expected
+  with cyrius 6.8.1 at the earliest.
 - [ ] **`_patrastore_ensure_table`'s existence probe after patra 1.16.1.** patra 1.16.1
   checks the table name before the 63-table cap, so a full database that holds
   `audit_entries` now answers `PATRA_ERR_EXISTS`, and the `SELECT COUNT(*)` probe runs only
